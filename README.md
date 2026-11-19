@@ -339,10 +339,12 @@ require_auth = false
 #### Framing
 
 ```text
-u32_be(len) || cbor(message)      # len <= 16 MiB
+u32_be(len) || cbor(message)      # len <= 32 MiB
 ```
 
 The first frame in both directions must be `hello`; incompatible versions are disconnected. The current `PROTOCOL_VERSION = 2`.
+
+Binary fields (`payload`, `reply.result`, `add_key.value`, `query_key.value`) are written as CBOR `bstr`; decoding also accepts the legacy integer array. The node must be NexusNet >= 0.7.0, the first release that emits `bstr` and accepts 32 MiB frames.
 
 #### Messages
 
@@ -371,7 +373,7 @@ Messages are discriminated by the text field `t`:
 | `service_request_to` | backend -> node | Start a P2P service request to a specific peer |
 
 - Correlation ids are UUIDs (encoded on the wire as a 16-byte CBOR `bstr`).
-- `reply.result` is **CBOR** bytes defined per op; `add_key`'s `value` is a `bstr` and is binary-safe.
+- `reply.result` is **CBOR** bytes defined per op; binary fields are CBOR `bstr` on the wire (readers also accept the legacy integer array). `add_key`'s `value` is binary-safe.
 - Control commands time out after 60 seconds by default and reply with `error{code:"timeout"}`.
 
 #### `reply.result` payloads
