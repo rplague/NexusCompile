@@ -433,7 +433,12 @@ fn hash_tree(
                 return true;
             }
             let name = entry.file_name().to_string_lossy();
-            if matches!(name.as_ref(), "target" | ".git" | "node_modules") {
+            // 只有 crate 根下的构建目录可以丢。更深层的 target 是合法源码目录，
+            // 例如 cc 的 src/target/{apple,generated,llvm,parser}.rs。
+            if entry.depth() == 1 && name == "target" {
+                return false;
+            }
+            if matches!(name.as_ref(), ".git" | "node_modules") {
                 return false;
             }
             if let Some(skip) = skip_dir
