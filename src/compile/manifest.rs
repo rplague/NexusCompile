@@ -901,6 +901,34 @@ mod tests {
     }
 
     #[test]
+    fn manifest_keeps_source_dirs_named_target() {
+        let root = TempDir::new("manifest-nested-target");
+        let out = root.join("out");
+        fs::create_dir_all(root.join("src/target")).unwrap();
+        fs::create_dir_all(root.join("target")).unwrap();
+        fs::create_dir_all(&out).unwrap();
+        fs::write(root.join("src/lib.rs"), "mod target;").unwrap();
+        fs::write(root.join("src/target.rs"), "mod apple;").unwrap();
+        fs::write(root.join("src/target/apple.rs"), "pub fn apple() {}").unwrap();
+        fs::write(root.join("target/ignored"), "ignored").unwrap();
+        let extern_path = root.join("libdep.rlib");
+        fs::write(&extern_path, "rlib bytes").unwrap();
+
+        let manifest = collect(&root, &out, &extern_path);
+        let paths: Vec<&str> = manifest.inputs.iter().map(|i| i.path.as_str()).collect();
+        assert!(
+            paths.contains(&"pkg/src/target/apple.rs"),
+            "nested source dir named target must be an input"
+        );
+        assert!(!paths.iter().any(|path| path.contains("target/ignored")));
+
+        let first = manifest.digest().unwrap();
+        fs::write(root.join("src/target/apple.rs"), "pub fn apple2() {}").unwrap();
+        let second = collect(&root, &out, &extern_path).digest().unwrap();
+        assert_ne!(first, second, "nested source change must change the digest");
+    }
+
+    #[test]
     fn target_installed_checks_sysroot() {
         assert!(target_installed(Path::new("rustc"), "").unwrap());
         assert!(!target_installed(Path::new("rustc"), "definitely-not-a-target").unwrap());
