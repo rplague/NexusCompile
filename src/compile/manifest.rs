@@ -1,6 +1,6 @@
 //! Action manifest and canonical action digest for a single rustc invocation.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::fs::File;
 use std::io::Read;
@@ -10,12 +10,11 @@ use std::sync::{Mutex, OnceLock};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use walkdir::WalkDir;
 
 use crate::compile::ToolchainInfo;
 use crate::compile::hash::hash_bytes;
+use crate::compile::unitspec;
 use crate::compile_protocol::Hash32;
-use crate::log::{LogLevel, LogStruct};
 use crate::util::args;
 use crate::util::path::resolve_path;
 
@@ -27,6 +26,26 @@ pub struct ManifestError(String);
 impl ManifestError {
     fn new(message: impl Into<String>) -> Self {
         Self(message.into())
+    }
+
+    /// Build an error for a unit whose inputs cannot be derived without
+    /// expanding macros.
+    fn unresolved(items: Vec<unitspec::Unresolved>) -> Self {
+        let first = items
+            .first()
+            .map(|item| match item {
+                unitspec::Unresolved::NonLiteralInclude { file, line } => {
+                    format!("non-literal include! at {}:{line}", file.display())
+                }
+                unitspec::Unresolved::ModuleLevelMacro { file, line } => {
+                    format!("module-level macro at {}:{line}", file.display())
+                }
+                unitspec::Unresolved::OutsideWorkspace { file } => {
+                    format!("file outside the workspace: {}", file.display())
+                }
+            })
+            .unwrap_or_default();
+        Self(format!("unit inputs cannot be derived: {first}"))
     }
 }
 
@@ -107,7 +126,7 @@ pub fn collect_manifest(
         env,
     );
     let canonical_env = canonicalize_env(env, &manifest_dir, &out_dir);
-    let inputs = collect_inputs(cwd, &manifest_dir, &out_dir, args, env)?;
+    let inputs = collect_inputs(cwd, &manifest_dir, args, env)?;
     let canonical_cwd = normalize_path_token(&cwd.to_string_lossy(), &out_dir, "<OUT>");
     let canonical_cwd = normalize_path_token(&canonical_cwd, &manifest_dir, "<MANIFEST>");
 
@@ -135,176 +154,54 @@ pub fn collect_manifest(
 fn collect_inputs(
     cwd: &Path,
     manifest_dir: &Path,
-    out_dir: &Path,
     args: &[String],
     env: &HashMap<String, String>,
 ) -> Result<Vec<InputBlob>, ManifestError> {
+    let parsed =
+        unitspec::parse_args(args, cwd).map_err(|error| ManifestError::new(error.to_string()))?;
+    let native_out_dir = env.get("OUT_DIR").map(|value| resolve_path(cwd, value));
+    let layout = unitspec::UnitLayout {
+        cwd,
+        manifest_dir,
+        out_dir: native_out_dir.as_deref(),
+    };
+    let (files, unresolved) = unitspec::walk_unit(&parsed, &layout, env)
+        .map_err(|error| ManifestError::new(error.to_string()))?;
+    if !unresolved.is_empty() {
+        return Err(ManifestError::unresolved(unresolved));
+    }
+
     let mut inputs = BTreeMap::<String, InputBlob>::new();
+    for file in &files {
+        add_artifact(&file.real, &file.logical, &mut inputs)?;
+    }
 
-    hash_tree(manifest_dir, "pkg", Some(out_dir), &mut inputs)?;
-
-    if let Some(out_dir) = env.get("OUT_DIR") {
-        let path = resolve_path(cwd, out_dir);
-        if path.exists() {
-            hash_tree(&path, "out", None, &mut inputs)?;
+    for extern_arg in &parsed.externs {
+        if extern_arg.path.is_file() {
+            let logical = format!("extern/{}", extern_arg.name);
+            add_artifact(&extern_arg.path, &logical, &mut inputs)?;
         }
     }
 
-    for (index, arg) in args.iter().enumerate() {
-        if arg == "--extern" {
-            if let Some(value) = args.get(index + 1) {
-                add_extern(cwd, value, &mut inputs)?;
-            }
-        } else if let Some(value) = arg.strip_prefix("--extern=") {
-            add_extern(cwd, value, &mut inputs)?;
+    // `-L` directories are explicit linker search paths from the command
+    // line; every artifact inside them can be loaded by rustc.
+    for link in &parsed.link_paths {
+        if !link.dir.is_dir() {
+            continue;
         }
-    }
-
-    let extern_names = extern_names(args);
-    let crate_name = args::value(args, "--crate-name").unwrap_or_default();
-    for (kind, path) in link_paths(cwd, args) {
-        add_dependency_files(&crate_name, &kind, &path, &extern_names, out_dir, &mut inputs)?;
-    }
-
-    if let Some(source) = args
-        .iter()
-        .rev()
-        .find(|arg| !arg.starts_with('-') && resolve_path(cwd, arg).is_file())
-    {
-        let path = resolve_path(cwd, source);
-        let logical = format!(
-            "source/{}",
-            path.file_name().unwrap_or_default().to_string_lossy()
-        );
-        add_file(&path, &logical, &mut inputs)?;
+        let kind = if link.kind.is_empty() {
+            "unknown"
+        } else {
+            link.kind.as_str()
+        };
+        for file in artifact_files(&link.dir)? {
+            let name = file.file_name().unwrap_or_default().to_string_lossy();
+            let logical = format!("deps/{kind}/{name}");
+            add_artifact(&file, &logical, &mut inputs)?;
+        }
     }
 
     Ok(inputs.into_values().collect())
-}
-
-fn add_extern(
-    cwd: &Path,
-    value: &str,
-    inputs: &mut BTreeMap<String, InputBlob>,
-) -> Result<(), ManifestError> {
-    let (name, path) = value.split_once('=').unwrap_or((value, value));
-    let path = resolve_path(cwd, path);
-    if !path.exists() {
-        return Ok(());
-    }
-    let logical = format!("extern/{name}");
-    add_artifact(&path, &logical, inputs)
-}
-
-fn link_paths(cwd: &Path, args: &[String]) -> Vec<(String, PathBuf)> {
-    let mut result = Vec::new();
-    let mut index = 0;
-    while index < args.len() {
-        let value = if args[index] == "-L" {
-            index += 1;
-            args.get(index).map(String::as_str)
-        } else {
-            args[index].strip_prefix("-L")
-        };
-        if let Some(value) = value {
-            let (kind, path) = value.split_once('=').unwrap_or(("unknown", value));
-            result.push((kind.to_string(), resolve_path(cwd, path)));
-        }
-        index += 1;
-    }
-    result
-}
-
-fn extern_names(args: &[String]) -> Vec<String> {
-    let mut result = Vec::new();
-    let mut index = 0;
-    while index < args.len() {
-        let value = if args[index] == "--extern" {
-            index += 1;
-            args.get(index).map(String::as_str)
-        } else {
-            args[index].strip_prefix("--extern=")
-        };
-        if let Some(value) = value {
-            let (name, _) = value.split_once('=').unwrap_or((value, value));
-            result.push(name.to_string());
-        }
-        index += 1;
-    }
-    result
-}
-
-fn dependency_closure(out_dir: &Path, externs: &[String]) -> Option<HashSet<String>> {
-    let profile_dir = out_dir.parent()?;
-    let fingerprint_dir = profile_dir.join(".fingerprint");
-    if !fingerprint_dir.is_dir() {
-        return None;
-    }
-
-    let mut edges = HashMap::<String, Vec<String>>::new();
-    for entry in std::fs::read_dir(&fingerprint_dir).ok()?.flatten() {
-        let path = entry.path();
-        if !path.is_dir() {
-            continue;
-        }
-        let Ok(files) = std::fs::read_dir(&path) else {
-            continue;
-        };
-        for file_entry in files.flatten() {
-            let file = file_entry.path();
-            let Some(file_name) = file.file_name().and_then(|name| name.to_str()) else {
-                continue;
-            };
-            let Some(crate_name) = file_name
-                .strip_prefix("lib-")
-                .and_then(|name| name.strip_suffix(".json"))
-            else {
-                continue;
-            };
-            let Ok(text) = std::fs::read_to_string(&file) else {
-                continue;
-            };
-            let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
-                continue;
-            };
-            let deps = value
-                .get("deps")
-                .and_then(|value| value.as_array())
-                .map(|deps| {
-                    deps.iter()
-                        .filter_map(|dep| dep.get(1).and_then(|name| name.as_str()))
-                        .map(str::to_string)
-                        .collect()
-                })
-                .unwrap_or_default();
-            edges.insert(crate_name.to_string(), deps);
-        }
-    }
-
-    if edges.is_empty() {
-        return None;
-    }
-
-    let mut closure = HashSet::new();
-    let mut queue: Vec<String> = externs.to_vec();
-    while let Some(name) = queue.pop() {
-        if !closure.insert(name.clone()) {
-            continue;
-        }
-        if let Some(deps) = edges.get(&name) {
-            queue.extend(deps.iter().cloned());
-        }
-    }
-    Some(closure)
-}
-
-/// Which artifacts of a `-L` directory must be bundled.
-#[derive(Debug)]
-enum LinkSelection {
-    /// Conservative superset: keep every artifact in the directory.
-    All,
-    /// Keep artifacts whose file name references one of these extern crates.
-    Closure(HashSet<String>),
 }
 
 fn artifact_files(dir: &Path) -> Result<Vec<PathBuf>, ManifestError> {
@@ -328,149 +225,6 @@ fn artifact_files(dir: &Path) -> Result<Vec<PathBuf>, ManifestError> {
     }
     files.sort();
     Ok(files)
-}
-
-fn artifact_matches(file: &Path, crate_name: &str) -> bool {
-    let name = file.file_name().unwrap_or_default().to_string_lossy();
-    name.starts_with(&format!("lib{crate_name}-")) || name.starts_with(&format!("lib{crate_name}."))
-}
-
-/// Select the artifacts of a `-L dependency` directory.
-///
-/// `dependency_closure` keys crates by the extern name the dependent uses.
-/// A dependency renamed in `Cargo.toml` (`package = "..."`) is only visible
-/// under its alias there, so the closure may name crates that match no
-/// artifact and silently drop whole subtrees. rustc needs a superset of what
-/// it loads, so an unresolvable closure falls back to the whole directory.
-fn dependency_selection(out_dir: &Path, externs: &[String], files: &[PathBuf]) -> LinkSelection {
-    let Some(closure) = dependency_closure(out_dir, externs) else {
-        return LinkSelection::All;
-    };
-    let unresolved: Vec<&String> = closure
-        .iter()
-        .filter(|crate_name| !files.iter().any(|file| artifact_matches(file, crate_name)))
-        .collect();
-    if unresolved.is_empty() {
-        return LinkSelection::Closure(closure);
-    }
-    LogStruct::new(
-        LogLevel::Warning,
-        "依赖闭包回退",
-        format!(
-            "closure={} unresolved={unresolved:?} reason=renamed-or-unknown-extern",
-            closure.len()
-        ),
-    )
-    .emit();
-    LinkSelection::All
-}
-
-fn add_dependency_files(
-    crate_name: &str,
-    kind: &str,
-    path: &Path,
-    externs: &[String],
-    out_dir: &Path,
-    inputs: &mut BTreeMap<String, InputBlob>,
-) -> Result<(), ManifestError> {
-    if !path.is_dir() {
-        return Ok(());
-    }
-    let files = artifact_files(path)?;
-    // Only `-L dependency` carries the transitive crate artifacts. Other kinds
-    // (native, framework, ...) point at directories whose contents are already
-    // part of the action inputs, so they keep the direct-extern filter.
-    let selection = if kind == "dependency" {
-        dependency_selection(out_dir, externs, &files)
-    } else {
-        LinkSelection::Closure(externs.iter().cloned().collect())
-    };
-
-    let mut matched = 0usize;
-    for file in &files {
-        if let LinkSelection::Closure(closure) = &selection
-            && !closure
-                .iter()
-                .any(|crate_name| artifact_matches(file, crate_name))
-        {
-            continue;
-        }
-        matched += 1;
-        let name = file.file_name().unwrap_or_default().to_string_lossy();
-        let logical = format!("deps/{kind}/{name}");
-        add_artifact(file, &logical, inputs)?;
-    }
-
-    if let Some(log_path) = std::env::var_os("NEXUSCOMPILE_SCAN_LOG") {
-        let selection_name = match &selection {
-            LinkSelection::All => "all",
-            LinkSelection::Closure(_) => "closure",
-        };
-        let line = format!(
-            "crate={crate_name} kind={kind} externs={externs:?} selection={selection_name} files={} matched={matched}\n",
-            files.len()
-        );
-        if let Ok(mut file) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(log_path)
-        {
-            use std::io::Write;
-            let _ = file.write_all(line.as_bytes());
-        }
-    }
-    Ok(())
-}
-
-fn hash_tree(
-    base: &Path,
-    prefix: &str,
-    skip_dir: Option<&Path>,
-    inputs: &mut BTreeMap<String, InputBlob>,
-) -> Result<(), ManifestError> {
-    if !base.exists() {
-        return Ok(());
-    }
-
-    let walker = WalkDir::new(base)
-        .follow_links(false)
-        .into_iter()
-        .filter_entry(|entry| {
-            if entry.depth() == 0 || !entry.file_type().is_dir() {
-                return true;
-            }
-            let name = entry.file_name().to_string_lossy();
-            // 只有 crate 根下的构建目录可以丢。更深层的 target 是合法源码目录，
-            // 例如 cc 的 src/target/{apple,generated,llvm,parser}.rs。
-            if entry.depth() == 1 && name == "target" {
-                return false;
-            }
-            if matches!(name.as_ref(), ".git" | "node_modules") {
-                return false;
-            }
-            if let Some(skip) = skip_dir
-                && entry.path().starts_with(skip)
-            {
-                return false;
-            }
-            true
-        });
-
-    for entry in walker {
-        let entry =
-            entry.map_err(|e| ManifestError::new(format!("walk {}: {e}", base.display())))?;
-        let path = entry.path();
-        if !entry.file_type().is_file() {
-            continue;
-        }
-
-        let relative = path
-            .strip_prefix(base)
-            .map_err(|e| ManifestError::new(format!("strip prefix: {e}")))?;
-        let logical = format!("{prefix}/{}", relative.to_string_lossy());
-        add_file(path, &logical, inputs)?;
-    }
-    Ok(())
 }
 
 fn add_file(
@@ -664,7 +418,7 @@ fn canonicalize_env(
     let mut result = BTreeMap::new();
 
     for (key, value) in env {
-        if !env_allowed(key) {
+        if env_excluded(key) {
             continue;
         }
         let mut normalized = normalize_path_token(value, out_dir, "<OUT>");
@@ -677,24 +431,12 @@ fn canonicalize_env(
     result
 }
 
-fn env_allowed(key: &str) -> bool {
+/// Environment keys the compiler cannot observe.
+fn env_excluded(key: &str) -> bool {
     matches!(
         key,
-        "OUT_DIR"
-            | "RUSTFLAGS"
-            | "TARGET"
-            | "HOST"
-            | "PROFILE"
-            | "OPT_LEVEL"
-            | "DEBUG"
-            | "SOURCE_DATE_EPOCH"
-            | "CARGO_INCREMENTAL"
-            | "CARGO_MANIFEST_DIR"
-            | "CARGO_MANIFEST_PATH"
-            | "CARGO_TARGET_DIR"
-    ) || key.starts_with("CARGO_CFG_")
-        || key.starts_with("CARGO_PKG_")
-        || (key.starts_with("CARGO_") && !key.contains("WRAPPER") && key != "CARGO_MAKEFLAGS")
+        "CARGO_MAKEFLAGS" | "_" | "SHLVL" | "OLDPWD" | "PWD" | "TERM" | "RUSTC_WRAPPER"
+    ) || key.starts_with("NEXUSCOMPILE_")
 }
 
 fn normalize_path_token(value: &str, path: &Path, placeholder: &str) -> String {
@@ -754,6 +496,13 @@ pub fn toolchain_info(rustc: &Path, target: &str) -> Result<ToolchainInfo, Manif
     Ok(info)
 }
 
+/// Identity of the compiler, as advertised to and matched by providers.
+///
+/// This value is a wire contract: a provider advertises it in
+/// `ToolchainCapability::id`, and `remote_candidates` only selects providers
+/// whose advertised id equals `TaskRequirements::toolchain.id`. It must
+/// therefore be portable across machines, which is why it is derived from the
+/// compiler's own `-vV` report rather than from local file metadata.
 pub fn toolchain_id(rustc: &Path, target: &str) -> Result<String, ManifestError> {
     toolchain_info(rustc, target).map(|info| info.id)
 }
@@ -854,6 +603,11 @@ mod tests {
         links: &[(&str, &Path)],
     ) -> ActionManifest {
         let env = base_env(root, out);
+        let crate_root = root.join("src/lib.rs");
+        if !crate_root.is_file() {
+            fs::create_dir_all(root.join("src")).unwrap();
+            fs::write(&crate_root, "pub fn demo() {}").unwrap();
+        }
         let mut args = vec![
             "--crate-name".into(),
             "demo".into(),
@@ -869,6 +623,7 @@ mod tests {
             args.push("-L".into());
             args.push(format!("{kind}={}", path.display()));
         }
+        args.push(crate_root.display().to_string());
         collect_manifest(root, Path::new("rustc"), &args, &env).unwrap()
     }
 
@@ -896,7 +651,12 @@ mod tests {
         fs::create_dir_all(root.join("target")).unwrap();
         fs::create_dir_all(root.join(".git")).unwrap();
         fs::create_dir_all(&out).unwrap();
-        fs::write(root.join("src/lib.rs"), "pub fn demo() {}").unwrap();
+        // OUT_DIR is only an input when the crate actually reads it.
+        fs::write(
+            root.join("src/lib.rs"),
+            "include_str!(\"../out/generated.rs\");",
+        )
+        .unwrap();
         fs::write(root.join("target/ignored"), "ignored").unwrap();
         fs::write(root.join(".git/ignored"), "ignored").unwrap();
         fs::write(out.join("generated.rs"), "pub fn generated() {}").unwrap();
@@ -981,13 +741,14 @@ mod tests {
             format!("native={}", build_out.display()),
             "-L".into(),
             format!("native={}", system.display()),
+            root.join("src/lib.rs").display().to_string(),
         ];
         let manifest = collect_manifest(&root, Path::new("rustc"), &args, &env).unwrap();
         let args = manifest.args.join(" ");
         assert!(args.contains("-L native=<OUT>"), "args: {args}");
         assert!(args.contains("-L native=<DEPS>/native"), "args: {args}");
         let paths: Vec<&str> = manifest.inputs.iter().map(|i| i.path.as_str()).collect();
-        assert!(paths.contains(&"out/libnative_core.a"));
+        assert!(paths.contains(&"deps/native/libnative_core.a"));
     }
 
     #[test]
@@ -1024,7 +785,7 @@ mod tests {
     }
 
     #[test]
-    fn closure_still_filters_unrelated_artifacts() {
+    fn link_dir_is_bundled_whole() {
         let root = TempDir::new("manifest-closure");
         let profile = root.join("profile");
         let out = profile.join("deps");
@@ -1043,12 +804,14 @@ mod tests {
 
         let manifest = collect_with(&root, &out, &extern_path, &[("dependency", &links)]);
         let paths: Vec<&str> = manifest.inputs.iter().map(|i| i.path.as_str()).collect();
+        // Every artifact in an explicit `-L` directory can be loaded by
+        // rustc at link time, so none of them is filtered out.
         assert!(paths.contains(&"deps/dependency/libdep_child-0000000000000001.rmeta"));
         assert!(
-            !paths
+            paths
                 .iter()
                 .any(|path| path.starts_with("deps/dependency/libunrelated")),
-            "unrelated artifacts must stay filtered"
+            "a `-L` directory is bundled whole"
         );
     }
 

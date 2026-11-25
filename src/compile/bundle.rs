@@ -64,14 +64,17 @@ pub fn build_bundle(
             manifest_dir.join(rest)
         } else if let Some(rest) = input.path.strip_prefix("out/") {
             out_dir.join(rest)
+        } else if let Some(rest) = input.path.strip_prefix("unit/") {
+            cwd.join(rest)
         } else if let Some(rest) = input.path.strip_prefix("deps/") {
             let (kind, name) = rest
                 .split_once('/')
                 .ok_or_else(|| format!("invalid dependency path {}", input.path))?;
             deps.iter()
-                .find(|(dep_kind, _)| dep_kind == kind)
+                .filter(|(dep_kind, _)| dep_kind == kind)
                 .map(|(_, path)| path.join(name))
-                .ok_or_else(|| format!("missing dependency path {kind}"))?
+                .find(|path| path.is_file())
+                .ok_or_else(|| format!("missing dependency path {kind}/{name}"))?
         } else if let Some(name) = input.path.strip_prefix("extern/") {
             externs
                 .get(name)

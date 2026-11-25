@@ -4,18 +4,20 @@ version = 4
 
 [[package]]
 name = "NexusCompile"
-version = "0.2.0-11211"
+version = "0.2.1"
 dependencies = [
  "async-trait",
  "chrono",
  "ciborium",
  "colored",
  "flate2",
+ "proc-macro2",
  "scopeguard",
  "serde",
  "serde_bytes",
  "serde_json",
  "sha2",
+ "syn 2.0.119",
  "tokio",
  "toml",
  "toml_edit",

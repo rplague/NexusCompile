@@ -4,6 +4,7 @@ pub mod cas;
 pub mod executor;
 pub mod hash;
 pub mod manifest;
+pub mod unitspec;
 
 use std::fmt;
 
