@@ -141,6 +141,10 @@ fn log_fallback(args: &[String], reason: &str) {
 
 fn try_remote(invocation: &Invocation) -> Result<CompileOutcome, WrapperError> {
     let cwd = env::current_dir()?;
+    let mut client = TaskSocketClient::connect(
+        &paths::task_socket_path(),
+        Duration::from_secs(SOCKET_TIMEOUT_SECS),
+    )?;
     wait_for_extern_siblings(&cwd, &invocation.args);
     let manifest = collect_manifest(
         &cwd,
@@ -155,11 +159,6 @@ fn try_remote(invocation: &Invocation) -> Result<CompileOutcome, WrapperError> {
     let out_dir = args::value(&invocation.args, "--out-dir")
         .map(|value| resolve_path(&cwd, &value))
         .ok_or(WrapperError::MissingOutDir)?;
-
-    let mut client = TaskSocketClient::connect(
-        &paths::task_socket_path(),
-        Duration::from_secs(SOCKET_TIMEOUT_SECS),
-    )?;
 
     match client.probe(task_id)? {
         LocalTaskResponseBody::Hit { outputs } => {
