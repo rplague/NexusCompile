@@ -1,6 +1,6 @@
 //! Action manifest and canonical action digest for a single rustc invocation.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::fs::File;
 use std::io::Read;
@@ -183,10 +183,45 @@ fn collect_inputs(
         }
     }
 
-    // `-L` directories are explicit linker search paths from the command
-    // line; every artifact inside them can be loaded by rustc.
+    // `-L` directories are explicit linker search paths. Only cargo's
+    // `dependency` pool can be narrowed: rustc loads each dependency by the
+    // `lib<name>-<hash>.<ext>` name recorded in the parent's metadata, so the
+    // unit's real input set is the transitive closure over those names. Other
+    // kinds (native archives and frameworks) carry no such marker and stay
+    // whole.
+    let dep_dirs: Vec<PathBuf> = parsed
+        .link_paths
+        .iter()
+        .filter(|link| link.kind == "dependency" && link.dir.is_dir())
+        .map(|link| link.dir.clone())
+        .collect();
+    let mut narrowed: Option<Vec<PathBuf>> = None;
+    if !dep_dirs.is_empty() && !closure_disabled() {
+        let mut candidates = Vec::new();
+        for dir in &dep_dirs {
+            candidates.extend(artifact_files(dir)?);
+        }
+        let seeds: Vec<PathBuf> = parsed
+            .externs
+            .iter()
+            .filter(|extern_arg| extern_arg.path.is_file())
+            .map(|extern_arg| extern_arg.path.clone())
+            .collect();
+        narrowed = link_closure(&candidates, &seeds);
+    }
+    let narrowed_on = narrowed.is_some();
+    if let Some(files) = narrowed {
+        for file in files {
+            let name = file.file_name().unwrap_or_default().to_string_lossy();
+            add_artifact(&file, &format!("deps/dependency/{name}"), &mut inputs)?;
+        }
+    }
+
     for link in &parsed.link_paths {
         if !link.dir.is_dir() {
+            continue;
+        }
+        if link.kind == "dependency" && narrowed_on {
             continue;
         }
         let kind = if link.kind.is_empty() {
@@ -202,6 +237,17 @@ fn collect_inputs(
     }
 
     Ok(inputs.into_values().collect())
+}
+
+/// `NEXUSCOMPILE_DEP_CLOSURE=off` restores whole-directory `-L` bundling.
+///
+/// The variable is filtered out of the manifest environment, so it never
+/// changes the action digest.
+fn closure_disabled() -> bool {
+    matches!(
+        std::env::var("NEXUSCOMPILE_DEP_CLOSURE").as_deref(),
+        Ok("off")
+    )
 }
 
 fn artifact_files(dir: &Path) -> Result<Vec<PathBuf>, ManifestError> {
@@ -225,6 +271,180 @@ fn artifact_files(dir: &Path) -> Result<Vec<PathBuf>, ManifestError> {
     }
     files.sort();
     Ok(files)
+}
+
+/// The unit hash cargo appends to an artifact name: `-<16 lowercase hex>`.
+type ArtifactHash = [u8; 16];
+
+/// Bytes kept from one read window so a marker split across chunks is seen.
+const MARKER_CARRY: usize = 16;
+
+/// Read window used by [`scan_markers`].
+const MARKER_CHUNK: usize = 4 * 1024 * 1024;
+
+/// Extract the unit hash from `lib<name>-<16hex>.(rlib|rmeta|so)`.
+///
+/// Only these three extensions carry a hash that rustc resolves by name.
+/// `.a` / `.dylib` / `.dll` have none and are therefore never narrowed away.
+fn artifact_hash(file: &Path) -> Option<ArtifactHash> {
+    let name = file.file_name()?.to_str()?;
+    let (stem, extension) = name.rsplit_once('.')?;
+    if !matches!(extension, "rlib" | "rmeta" | "so") {
+        return None;
+    }
+    let (_, suffix) = stem.rsplit_once('-')?;
+    decode_hash(suffix.as_bytes())
+}
+
+fn decode_hash(bytes: &[u8]) -> Option<ArtifactHash> {
+    if bytes.len() != 16 {
+        return None;
+    }
+    let mut hash = [0u8; 16];
+    for (slot, byte) in hash.iter_mut().zip(bytes) {
+        *slot = match *byte {
+            b'0'..=b'9' => *byte - b'0',
+            b'a'..=b'f' => *byte - b'a' + 10,
+            _ => return None,
+        };
+    }
+    Some(hash)
+}
+
+/// Collect every `-<16 hex>` marker embedded in one artifact.
+///
+/// cargo records each dependency's `-C extra-filename` inside the crate
+/// metadata as a plain ASCII string, so a byte scan recovers the dependency
+/// names without decoding — or versioning — rustc's metadata format. This
+/// works for both containers: a standalone `.rmeta` starts with the raw
+/// `rust\0\0\0<version>` header, while an rlib embeds an ELF member.
+///
+/// A marker only matters if it names a file inside the `-L` directories, so
+/// false positives (source paths, registry hashes) cost nothing. The scan
+/// therefore does no extra validation beyond `-` plus sixteen hex digits.
+fn scan_markers(path: &Path, chunk: usize) -> std::io::Result<Vec<ArtifactHash>> {
+    let mut file = File::open(path)?;
+    let size = file.metadata()?.len() as usize;
+    let floor = MARKER_CARRY * 2;
+    let chunk = chunk.max(floor).min(size.saturating_add(1).max(floor));
+    let mut buffer = vec![0u8; chunk];
+    let mut window: Vec<u8> = Vec::with_capacity(chunk + MARKER_CARRY);
+    let mut carry: Vec<u8> = Vec::new();
+    let mut found = Vec::new();
+    let mut seen = HashSet::new();
+
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        window.clear();
+        window.extend_from_slice(&carry);
+        window.extend_from_slice(&buffer[..read]);
+        scan_window(&window, &mut found, &mut seen);
+        let keep = window.len().saturating_sub(MARKER_CARRY);
+        carry.clear();
+        carry.extend_from_slice(&window[keep..]);
+    }
+
+    Ok(found)
+}
+
+/// Push every marker fully contained in `window`.
+///
+/// A marker is `-` followed by sixteen hex digits. The tail shorter than one
+/// marker is carried into the next window, so nothing is lost at a boundary.
+fn scan_window(window: &[u8], found: &mut Vec<ArtifactHash>, seen: &mut HashSet<ArtifactHash>) {
+    let mut index = 0;
+    while index + 17 <= window.len() {
+        if window[index] == b'-'
+            && let Some(hash) = decode_hash(&window[index + 1..index + 17])
+            && seen.insert(hash)
+        {
+            found.push(hash);
+        }
+        index += 1;
+    }
+}
+
+/// Prefer the metadata-only artifact: it carries the same markers in far fewer
+/// bytes (identical marker sets on every crate that ships both).
+fn metadata_probe(file: &Path) -> PathBuf {
+    if file.extension().and_then(|value| value.to_str()) == Some("rmeta") {
+        return file.to_path_buf();
+    }
+    let rmeta = file.with_extension("rmeta");
+    if rmeta.is_file() { rmeta } else { file.to_path_buf() }
+}
+
+/// Files under `-L dependency` that this unit can actually load.
+///
+/// rustc resolves every dependency by the exact file name recorded in its
+/// metadata (`lib<name>-<hash>.<ext>`), so the unit's real input set is the
+/// transitive closure over those names. Returning `None` means no marker
+/// resolved, which is the signal to keep the whole directory: that happens for
+/// dependency sets made only of leaf crates, and for any future change to the
+/// metadata encoding.
+fn link_closure(candidates: &[PathBuf], seeds: &[PathBuf]) -> Option<Vec<PathBuf>> {
+    let mut by_hash: HashMap<ArtifactHash, Vec<PathBuf>> = HashMap::new();
+    let mut plain: Vec<PathBuf> = Vec::new();
+    for candidate in candidates {
+        match artifact_hash(candidate) {
+            Some(hash) => by_hash.entry(hash).or_default().push(candidate.clone()),
+            None => plain.push(candidate.clone()),
+        }
+    }
+    let candidate_set: HashSet<PathBuf> = candidates.iter().cloned().collect();
+
+    let mut visited: HashSet<ArtifactHash> = HashSet::new();
+    let mut scanned: HashSet<ArtifactHash> = HashSet::new();
+    let mut chosen: HashSet<PathBuf> = HashSet::new();
+    let mut stack: Vec<PathBuf> = Vec::new();
+
+    // A seed pulls in its own siblings (`.rmeta` next to `.rlib`) even before
+    // the closure walk starts.
+    for seed in seeds {
+        if let Some(hash) = artifact_hash(seed)
+            && visited.insert(hash)
+            && let Some(files) = by_hash.get(&hash)
+        {
+            stack.extend(files.iter().cloned());
+        }
+        stack.push(seed.clone());
+    }
+
+    let mut resolved = 0usize;
+    while let Some(file) = stack.pop() {
+        if candidate_set.contains(&file) {
+            chosen.insert(file.clone());
+        }
+        if let Some(hash) = artifact_hash(&file)
+            && !scanned.insert(hash)
+        {
+            continue;
+        }
+        let probe = metadata_probe(&file);
+        let markers = scan_markers(&probe, MARKER_CHUNK).ok()?;
+        for marker in markers {
+            if !visited.insert(marker) {
+                continue;
+            }
+            let Some(files) = by_hash.get(&marker) else {
+                continue;
+            };
+            resolved += 1;
+            stack.extend(files.iter().cloned());
+        }
+    }
+
+    if resolved == 0 {
+        return None;
+    }
+
+    let mut files: Vec<PathBuf> = chosen.into_iter().chain(plain).collect();
+    files.sort();
+    files.dedup();
+    Some(files)
 }
 
 fn add_file(
@@ -804,14 +1024,14 @@ mod tests {
 
         let manifest = collect_with(&root, &out, &extern_path, &[("dependency", &links)]);
         let paths: Vec<&str> = manifest.inputs.iter().map(|i| i.path.as_str()).collect();
-        // Every artifact in an explicit `-L` directory can be loaded by
-        // rustc at link time, so none of them is filtered out.
+        // These artifacts carry no `-<hash>` marker, so the closure cannot be
+        // derived and the whole directory is kept.
         assert!(paths.contains(&"deps/dependency/libdep_child-0000000000000001.rmeta"));
         assert!(
             paths
                 .iter()
                 .any(|path| path.starts_with("deps/dependency/libunrelated")),
-            "a `-L` directory is bundled whole"
+            "without markers a `-L` directory is bundled whole"
         );
     }
 
@@ -835,5 +1055,185 @@ mod tests {
             paths.contains(&"deps/dependency/libany-0000000000000001.rmeta"),
             "without a fingerprint graph the whole link dir is kept"
         );
+    }
+
+    fn artifacts(links: &Path, names: &[(&str, &[u8])]) -> Vec<PathBuf> {
+        names
+            .iter()
+            .map(|(name, body)| {
+                let path = links.join(name);
+                fs::write(&path, body).unwrap();
+                path
+            })
+            .collect()
+    }
+
+    #[test]
+    fn closure_follows_metadata_markers() {
+        let root = TempDir::new("closure-markers");
+        let out = root.join("out");
+        let links = root.join("links");
+        fs::create_dir_all(&out).unwrap();
+        fs::create_dir_all(&links).unwrap();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("src/lib.rs"), "pub fn demo() {}").unwrap();
+        let created = artifacts(
+            &links,
+            &[
+                ("libalpha-1111111111111111.rlib", b"x-2222222222222222y"),
+                ("libbeta-2222222222222222.rlib", b"x-3333333333333333y"),
+                ("libgamma-3333333333333333.rlib", b"leaf"),
+                ("libnoise-4444444444444444.rlib", b"noise"),
+            ],
+        );
+
+        let manifest = collect_with(&root, &out, &created[0], &[("dependency", &links)]);
+        let paths: Vec<&str> = manifest.inputs.iter().map(|i| i.path.as_str()).collect();
+        assert!(paths.contains(&"deps/dependency/libalpha-1111111111111111.rlib"));
+        assert!(paths.contains(&"deps/dependency/libbeta-2222222222222222.rlib"));
+        assert!(paths.contains(&"deps/dependency/libgamma-3333333333333333.rlib"));
+        assert!(
+            !paths.iter().any(|path| path.contains("libnoise")),
+            "an artifact outside the closure must not be bundled"
+        );
+    }
+
+    #[test]
+    fn closure_falls_back_without_markers() {
+        let root = TempDir::new("closure-fallback");
+        let out = root.join("out");
+        let links = root.join("links");
+        fs::create_dir_all(&out).unwrap();
+        fs::create_dir_all(&links).unwrap();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("src/lib.rs"), "pub fn demo() {}").unwrap();
+        let created = artifacts(
+            &links,
+            &[
+                ("libalpha-1111111111111111.rlib", b"no markers here"),
+                ("libnoise-4444444444444444.rlib", b"noise"),
+            ],
+        );
+
+        let manifest = collect_with(&root, &out, &created[0], &[("dependency", &links)]);
+        let paths: Vec<&str> = manifest.inputs.iter().map(|i| i.path.as_str()).collect();
+        assert!(
+            paths.contains(&"deps/dependency/libnoise-4444444444444444.rlib"),
+            "without any resolved marker the whole directory is kept"
+        );
+    }
+
+    #[test]
+    fn closure_keeps_every_flavour_of_a_hash() {
+        let root = TempDir::new("closure-flavours");
+        let links = root.join("links");
+        fs::create_dir_all(&links).unwrap();
+        let created = artifacts(
+            &links,
+            &[
+                ("libalpha-1111111111111111.rlib", b"x-2222222222222222"),
+                ("libbeta-2222222222222222.rlib", b"leaf"),
+                ("libbeta-2222222222222222.rmeta", b"leaf"),
+            ],
+        );
+
+        let closure = link_closure(&created, &created[..1]).unwrap();
+        assert!(closure.contains(&created[0]));
+        assert!(closure.contains(&created[1]), "the rlib sibling is needed to link");
+        assert!(closure.contains(&created[2]), "`--extern` may name the rmeta");
+    }
+
+    #[test]
+    fn closure_ignores_unresolved_markers() {
+        let root = TempDir::new("closure-unresolved");
+        let links = root.join("links");
+        fs::create_dir_all(&links).unwrap();
+        let created = artifacts(
+            &links,
+            &[
+                ("libalpha-1111111111111111.rlib", b"a-1949cf8c6b5b557f b-2222222222222222"),
+                ("libbeta-2222222222222222.rlib", b"leaf"),
+            ],
+        );
+
+        let closure = link_closure(&created, &created[..1]).unwrap();
+        assert_eq!(closure.len(), 2);
+        assert!(closure.contains(&created[0]));
+        assert!(closure.contains(&created[1]));
+    }
+
+    #[test]
+    fn closure_keeps_unmarked_extensions() {
+        let root = TempDir::new("closure-native");
+        let links = root.join("links");
+        fs::create_dir_all(&links).unwrap();
+        let created = artifacts(
+            &links,
+            &[
+                ("libalpha-1111111111111111.rlib", b"x-2222222222222222"),
+                ("libbeta-2222222222222222.rlib", b"leaf"),
+                ("libnative_core.a", b"archive"),
+            ],
+        );
+
+        let closure = link_closure(&created, &created[..1]).unwrap();
+        assert!(
+            closure.contains(&created[2]),
+            "archives carry no unit hash and are never narrowed away"
+        );
+    }
+
+    #[test]
+    fn marker_scan_survives_chunk_boundary() {
+        let root = TempDir::new("closure-chunk");
+        let file = root.join("libalpha-1111111111111111.rlib");
+        let mut body = vec![b'a'; 56];
+        body.extend_from_slice(b"-2222222222222222");
+        body.extend_from_slice(&[b'a'; 56]);
+        fs::write(&file, &body).unwrap();
+
+        let markers = scan_markers(&file, 64).unwrap();
+        let expected = decode_hash(b"2222222222222222").unwrap();
+        assert!(
+            markers.contains(&expected),
+            "a marker split across read windows must still be found"
+        );
+    }
+
+    #[test]
+    fn closure_falls_back_when_a_seed_cannot_be_read() {
+        let root = TempDir::new("closure-missing-seed");
+        let links = root.join("links");
+        fs::create_dir_all(&links).unwrap();
+        let created = artifacts(&links, &[("libbeta-2222222222222222.rlib", b"leaf")]);
+        let missing = root.join("missing.rlib");
+
+        assert!(
+            link_closure(&created, &[missing]).is_none(),
+            "an unreadable artifact must keep the whole directory"
+        );
+    }
+
+    #[test]
+    fn closure_walks_more_than_one_hop() {
+        let root = TempDir::new("closure-chain");
+        let links = root.join("links");
+        fs::create_dir_all(&links).unwrap();
+        let created = artifacts(
+            &links,
+            &[
+                ("libalpha-1111111111111111.rlib", b"x-2222222222222222"),
+                ("libbeta-2222222222222222.rlib", b"x-3333333333333333"),
+                ("libgamma-3333333333333333.rlib", b"leaf"),
+                ("libnoise-4444444444444444.rlib", b"noise"),
+            ],
+        );
+
+        let closure = link_closure(&created, &created[..1]).unwrap();
+        assert_eq!(closure, vec![
+            created[0].clone(),
+            created[1].clone(),
+            created[2].clone(),
+        ]);
     }
 }

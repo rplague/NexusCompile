@@ -17,7 +17,7 @@ mod local_remote {
     use std::path::{Path, PathBuf};
 
     use crate::compile::TaskSource;
-    use crate::compile::bundle::{TaskJob, build_bundle};
+    use crate::compile::bundle::{TaskJob, build_bundle, decode_bundle};
     use crate::compile::cache::ResultCache;
     use crate::compile::executor;
     use crate::compile::hash::{hash_bytes, hash_file};
@@ -98,6 +98,126 @@ mod local_remote {
         assert!(!first.cache_hit);
         assert!(job.prepare().unwrap().prepared.out_dir.join("libdemo.rlib").is_file());
         assert!(cache.lookup(&job.task_id).is_some());
+    }
+
+    fn rustc(args: &[String]) {
+        let status = std::process::Command::new("rustc")
+            .args(args)
+            .status()
+            .expect("spawn rustc");
+        assert!(status.success(), "rustc failed: {args:?}");
+    }
+
+    fn build_artifact(work: &Path, deps: &Path, name: &str, hash: &str, body: &str, externs: &[(&str, &Path)]) {
+        let source = work.join(format!("{name}.rs"));
+        fs::write(&source, body).unwrap();
+        let mut args: Vec<String> = vec![
+            "--crate-name".into(),
+            name.into(),
+            "--crate-type".into(),
+            "lib".into(),
+            "--edition".into(),
+            "2021".into(),
+            "--emit=metadata,link".into(),
+            "-C".into(),
+            format!("extra-filename=-{hash}"),
+            "--out-dir".into(),
+            deps.display().to_string(),
+        ];
+        for (extern_name, path) in externs {
+            args.push("--extern".into());
+            args.push(format!("{extern_name}={}", path.display()));
+        }
+        args.push(source.display().to_string());
+        rustc(&args);
+    }
+
+    #[test]
+    fn local_compile_ignores_unrelated_dependency_artifacts() {
+        let root = crate::test_support::TempDir::new("local-closure");
+        let work = root.join("work");
+        let project = root.join("project");
+        let deps = root.join("deps");
+        let out = project.join("out");
+        fs::create_dir_all(&work).unwrap();
+        fs::create_dir_all(project.join("src")).unwrap();
+        fs::create_dir_all(&deps).unwrap();
+        fs::create_dir_all(&out).unwrap();
+
+        build_artifact(&work, &deps, "leaf", "1111111111111111", "pub fn leaf() -> u32 { 1 }\n", &[]);
+        let leaf = deps.join("libleaf-1111111111111111.rmeta");
+        build_artifact(
+            &work,
+            &deps,
+            "dep",
+            "2222222222222222",
+            "pub fn dep() -> u32 { leaf::leaf() }\n",
+            &[("leaf", &leaf)],
+        );
+        build_artifact(
+            &work,
+            &deps,
+            "noise",
+            "4444444444444444",
+            "pub fn noise() -> u32 { 9 }\n",
+            &[],
+        );
+
+        fs::write(project.join("src/lib.rs"), "pub fn demo() -> u32 { dep::dep() }\n").unwrap();
+        let args: Vec<String> = vec![
+            "--crate-name".into(),
+            "demo".into(),
+            "--crate-type".into(),
+            "lib".into(),
+            "--edition".into(),
+            "2021".into(),
+            "--out-dir".into(),
+            out.display().to_string(),
+            "--emit=dep-info,metadata,link".into(),
+            "--extern".into(),
+            format!("dep={}", deps.join("libdep-2222222222222222.rmeta").display()),
+            "-L".into(),
+            format!("dependency={}", deps.display()),
+            project.join("src/lib.rs").display().to_string(),
+        ];
+        let env = HashMap::from([
+            ("CARGO_MANIFEST_DIR".into(), project.display().to_string()),
+            ("OUT_DIR".into(), project.join("generated").display().to_string()),
+            ("TARGET".into(), "x86_64-unknown-linux-gnu".into()),
+            ("PROFILE".into(), "debug".into()),
+            ("CARGO_INCREMENTAL".into(), "0".into()),
+        ]);
+        let manifest = collect_manifest(&project, Path::new("rustc"), &args, &env).unwrap();
+        let task_id = manifest.digest().unwrap();
+        let bundle = build_bundle(&project, &args, &env, &manifest).unwrap();
+        let decoded = decode_bundle(&bundle).unwrap();
+        assert!(
+            !decoded.files.iter().any(|file| file.path.contains("libnoise")),
+            "an artifact outside the closure must not be bundled"
+        );
+        assert!(decoded.files.iter().any(|file| file.path.contains("libleaf")));
+
+        let bundle_path = root.join("bundle");
+        fs::write(&bundle_path, &bundle).unwrap();
+        let bundle_hash = hash_bytes(&bundle);
+        let (_, bundle_len) = hash_file(&bundle_path).unwrap();
+        let job = TaskJob::from_bundle_file(
+            &bundle_path,
+            task_id,
+            bundle_hash,
+            bundle_len,
+            root.join("task"),
+            manifest.toolchain_id.clone(),
+            manifest.target.clone(),
+        )
+        .unwrap();
+
+        let cache = ResultCache::open(&root.join("cache"), 32 * 1024 * 1024).unwrap();
+        let workspace = Workspace::new(&root.join("cache"));
+        let result =
+            executor::execute_job(&job, "rustc", &cache, &workspace, TaskSource::Local).unwrap();
+        assert_eq!(result.exit_code, 0);
+        assert!(job.prepare().unwrap().prepared.out_dir.join("libdemo.rlib").is_file());
     }
 
     #[tokio::test]
