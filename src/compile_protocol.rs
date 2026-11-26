@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 /// Application protocol version.
-pub const APP_PROTOCOL_VERSION: u16 = 2;
+pub const APP_PROTOCOL_VERSION: u16 = 3;
 
 /// A NexusNet peer identity.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -33,7 +33,7 @@ impl std::fmt::Display for PeerId {
     }
 }
 
-/// A 32-byte content/action hash. Encoded as CBOR bstr.
+/// A 32-byte hash. Encoded as CBOR bstr.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Hash32(pub [u8; 32]);
 
@@ -59,10 +59,22 @@ impl<'de> Deserialize<'de> for Hash32 {
     }
 }
 
-/// Task identity: the action manifest hash.
+/// Unit identity: `sha256(CBOR(ActionManifest))`.
+///
+/// This is the only key any cache in the crate uses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(transparent)]
-pub struct TaskId(pub Hash32);
+pub struct UnitHash(pub Hash32);
+
+impl UnitHash {
+    pub fn hex(&self) -> String {
+        let mut text = String::with_capacity(64);
+        for byte in self.0.0 {
+            text.push_str(&format!("{byte:02x}"));
+        }
+        text
+    }
+}
 
 /// Reservation identity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -81,10 +93,10 @@ impl Default for LeaseId {
     }
 }
 
-/// One content-addressed output blob.
+/// A stored artifact: bytes plus their checksum, never used as a key.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BlobRef {
-    pub hash: Hash32,
+pub struct StoredArtifact {
+    pub checksum: Hash32,
     pub size: u64,
 }
 
@@ -95,13 +107,13 @@ pub struct ToolchainCapability {
     pub target: String,
 }
 
-/// One output file in a remote task result.
+/// One artifact of a unit, addressed by its path inside the unit.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct OutputRef {
+pub struct ArtifactRef {
     pub path: String,
-    pub hash: Hash32,
     pub size: u64,
     pub mode: u32,
+    pub checksum: Hash32,
 }
 
 /// Application-level error code.
@@ -126,7 +138,7 @@ pub enum TaskState {
     Queued,
     Running,
     Done {
-        outputs: Vec<OutputRef>,
+        artifacts: Vec<ArtifactRef>,
     },
     Failed {
         code: ErrorCode,
@@ -176,38 +188,39 @@ pub enum AppRequest {
     },
     Reserve {
         consumer: PeerId,
-        task_id: TaskId,
+        unit: UnitHash,
         slots: u32,
-        input_manifest: Hash32,
+        plan_hash: Hash32,
         #[serde(default)]
         toolchain_id: String,
         #[serde(default)]
         target: String,
     },
-    BlobPut {
-        task_id: TaskId,
-        hash: Hash32,
+    PlanPut {
+        unit: UnitHash,
+        plan_hash: Hash32,
         offset: u64,
         #[serde(with = "serde_bytes")]
         data: Vec<u8>,
     },
-    BlobGet {
-        hash: Hash32,
+    ArtifactGet {
+        unit: UnitHash,
+        path: String,
         offset: u64,
         len: u32,
     },
     TaskReady {
-        task_id: TaskId,
+        unit: UnitHash,
         lease_id: LeaseId,
     },
     Status {
-        task_id: TaskId,
+        unit: UnitHash,
     },
     Cancel {
-        task_id: TaskId,
+        unit: UnitHash,
     },
-    FetchCached {
-        task_id: TaskId,
+    FetchUnit {
+        unit: UnitHash,
     },
     ResultAck {
         lease_id: LeaseId,
@@ -228,12 +241,12 @@ pub enum AppResponse {
     },
     Ack,
     Cached {
-        task_id: TaskId,
-        outputs: Vec<OutputRef>,
+        unit: UnitHash,
+        artifacts: Vec<ArtifactRef>,
         lease_id: LeaseId,
     },
     Granted {
-        task_id: TaskId,
+        unit: UnitHash,
         lease_id: LeaseId,
     },
     Busy {
@@ -244,7 +257,8 @@ pub enum AppResponse {
         message: String,
     },
     Chunk {
-        hash: Hash32,
+        unit: UnitHash,
+        path: String,
         offset: u64,
         #[serde(with = "serde_bytes")]
         data: Vec<u8>,
@@ -290,7 +304,7 @@ mod tests {
     #[test]
     fn all_messages_and_hash32_roundtrip() {
         let consumer = PeerId::new("12D3KooWtest");
-        let task_id = TaskId(Hash32([7; 32]));
+        let unit = UnitHash(Hash32([7; 32]));
         let lease_id = LeaseId::new();
 
         roundtrip_request(AppRequest::Subscribe {
@@ -310,27 +324,28 @@ mod tests {
         });
         roundtrip_request(AppRequest::Reserve {
             consumer: consumer.clone(),
-            task_id,
+            unit,
             slots: 1,
-            input_manifest: Hash32([8; 32]),
+            plan_hash: Hash32([8; 32]),
             toolchain_id: "toolchain-id".into(),
             target: "x86_64-unknown-linux-gnu".into(),
         });
-        roundtrip_request(AppRequest::BlobPut {
-            task_id,
-            hash: Hash32([9; 32]),
+        roundtrip_request(AppRequest::PlanPut {
+            unit,
+            plan_hash: Hash32([9; 32]),
             offset: 0,
             data: vec![1, 2, 3],
         });
-        roundtrip_request(AppRequest::BlobGet {
-            hash: Hash32([9; 32]),
+        roundtrip_request(AppRequest::ArtifactGet {
+            unit,
+            path: "libdemo.rlib".into(),
             offset: 0,
             len: 3,
         });
-        roundtrip_request(AppRequest::TaskReady { task_id, lease_id });
-        roundtrip_request(AppRequest::Status { task_id });
-        roundtrip_request(AppRequest::Cancel { task_id });
-        roundtrip_request(AppRequest::FetchCached { task_id });
+        roundtrip_request(AppRequest::TaskReady { unit, lease_id });
+        roundtrip_request(AppRequest::Status { unit });
+        roundtrip_request(AppRequest::Cancel { unit });
+        roundtrip_request(AppRequest::FetchUnit { unit });
         roundtrip_request(AppRequest::ResultAck { lease_id });
 
         let provider = PeerId::new("12D3KooWprovider");
@@ -346,23 +361,24 @@ mod tests {
         });
         roundtrip_response(AppResponse::Ack);
         roundtrip_response(AppResponse::Cached {
-            task_id,
-            outputs: vec![OutputRef {
+            unit,
+            artifacts: vec![ArtifactRef {
                 path: "libdemo.rlib".into(),
-                hash: Hash32([2; 32]),
                 size: 3,
                 mode: 0o644,
+                checksum: Hash32([2; 32]),
             }],
             lease_id,
         });
-        roundtrip_response(AppResponse::Granted { task_id, lease_id });
+        roundtrip_response(AppResponse::Granted { unit, lease_id });
         roundtrip_response(AppResponse::Busy { retry_after_ms: 6 });
         roundtrip_response(AppResponse::Rejected {
             code: ErrorCode::Rejected,
             message: "no".into(),
         });
         roundtrip_response(AppResponse::Chunk {
-            hash: Hash32([2; 32]),
+            unit,
+            path: "libdemo.rlib".into(),
             offset: 0,
             data: vec![1, 2, 3],
         });

@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use crate::compile::cache::ResultCache;
+use crate::compile::unit_cache::UnitCache;
 use crate::compile_protocol::PeerId;
 use crate::config::{ConfigHandle, ServiceConfig};
 use crate::control::{self, ControlHandle, ControlPlane};
@@ -15,7 +15,7 @@ use crate::workspace::Workspace;
 pub struct AppState {
     pub provider: Arc<Provider>,
     pub consumer: Arc<Consumer>,
-    pub cache: Arc<ResultCache>,
+    pub cache: Arc<UnitCache>,
     pub workspace: Arc<Workspace>,
     pub config: ConfigHandle,
     pub control: ControlHandle,
@@ -26,7 +26,7 @@ impl AppState {
     pub fn new(
         provider: Arc<Provider>,
         consumer: Arc<Consumer>,
-        cache: Arc<ResultCache>,
+        cache: Arc<UnitCache>,
         workspace: Arc<Workspace>,
         config: ConfigHandle,
         control: ControlHandle,

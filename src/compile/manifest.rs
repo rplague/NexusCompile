@@ -14,11 +14,11 @@ use sha2::{Digest, Sha256};
 use crate::compile::ToolchainInfo;
 use crate::compile::hash::hash_bytes;
 use crate::compile::unitspec;
-use crate::compile_protocol::Hash32;
+use crate::compile_protocol::{Hash32, UnitHash};
 use crate::util::args;
 use crate::util::path::resolve_path;
 
-pub const MANIFEST_SCHEMA: u16 = 1;
+pub const MANIFEST_SCHEMA: u16 = 2;
 
 #[derive(Debug, Clone)]
 pub struct ManifestError(String);
@@ -60,10 +60,9 @@ impl std::error::Error for ManifestError {}
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InputBlob {
     pub path: String,
-    pub hash: Hash32,
+    /// The unit that produced this artifact, when its `.nexus` marker says so.
+    pub unit: Option<UnitHash>,
     pub size: u64,
-    /// True when `hash` is the producing task id instead of the file content.
-    pub identity: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -461,15 +460,16 @@ fn add_file(
         logical.to_string(),
         InputBlob {
             path: logical.to_string(),
-            hash,
+            unit: None,
             size,
-            identity: false,
         },
     );
     Ok(())
 }
 
-/// Record an upstream artifact by the task id that produced it, when available.
+/// Record an upstream artifact by the unit that produced it, when its marker
+/// is present. Artifacts without a marker are recorded by content, which makes
+/// the plan carry their bytes instead of a reference.
 fn add_artifact(
     path: &Path,
     logical: &str,
@@ -478,14 +478,13 @@ fn add_artifact(
     if inputs.contains_key(logical) {
         return Ok(());
     }
-    if let Some(identity) = read_identity(path) {
+    if let Some(unit) = read_unit_marker(path) {
         inputs.insert(
             logical.to_string(),
             InputBlob {
                 path: logical.to_string(),
-                hash: identity,
+                unit: Some(unit),
                 size: 0,
-                identity: true,
             },
         );
         return Ok(());
@@ -493,7 +492,8 @@ fn add_artifact(
     add_file(path, logical, inputs)
 }
 
-fn read_identity(path: &Path) -> Option<Hash32> {
+/// Read `<artifact>.nexus`, which stores the unit hash that produced it.
+fn read_unit_marker(path: &Path) -> Option<UnitHash> {
     let sidecar = PathBuf::from(format!("{}.nexus", path.display()));
     let text = std::fs::read_to_string(sidecar).ok()?;
     let text = text.trim();
@@ -504,7 +504,7 @@ fn read_identity(path: &Path) -> Option<Hash32> {
     for (slot, pair) in bytes.iter_mut().zip(text.as_bytes().chunks(2)) {
         *slot = u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()?;
     }
-    Some(Hash32(bytes))
+    Some(UnitHash(Hash32(bytes)))
 }
 
 /// Append one line describing a file at a specific phase, for diagnosing
@@ -781,7 +781,7 @@ mod tests {
     }
 
     #[test]
-    fn artifact_identity_overrides_content_hash() {
+    fn unit_marker_overrides_content_hash() {
         let root = TempDir::new("artifact-identity");
         let artifact = root.join("libfoo.rlib");
         let logical = "deps/dependency/libfoo.rlib";
@@ -791,9 +791,8 @@ mod tests {
         let mut inputs = BTreeMap::new();
         add_artifact(&artifact, logical, &mut inputs).unwrap();
         let blob = inputs.get(logical).unwrap();
-        assert!(blob.identity);
+        assert_eq!(blob.unit, Some(UnitHash(Hash32([0xaa; 32]))));
         assert_eq!(blob.size, 0);
-        assert_eq!(blob.hash, Hash32([0xaa; 32]));
 
         fs::write(&artifact, b"two").unwrap();
         let mut again = BTreeMap::new();
@@ -803,7 +802,7 @@ mod tests {
         fs::remove_file(root.join("libfoo.rlib.nexus")).unwrap();
         let mut fallback = BTreeMap::new();
         add_artifact(&artifact, logical, &mut fallback).unwrap();
-        assert!(!fallback.get(logical).unwrap().identity);
+        assert!(fallback.get(logical).unwrap().unit.is_none());
     }
 
     fn base_env(root: &Path, out: &Path) -> HashMap<String, String> {

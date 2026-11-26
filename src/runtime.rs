@@ -14,7 +14,7 @@ use tokio::task::{JoinHandle, JoinSet};
 use crate::capacity::{
     CapacitySample, CapacitySource, FixedSource, LinuxProcSource, calculate_capacity,
 };
-use crate::compile::cache::ResultCache;
+use crate::compile::unit_cache::UnitCache;
 use crate::compile_protocol::PeerId;
 use crate::config::{ConfigError, ConfigHandle, ServiceConfig};
 use crate::connection;
@@ -256,7 +256,7 @@ struct RuntimeServices {
     coordinator: Arc<Coordinator>,
     scheduler: Arc<TaskScheduler>,
     task_queue: Arc<TaskQueue>,
-    cache: Arc<ResultCache>,
+    cache: Arc<UnitCache>,
     workspace: Arc<Workspace>,
     control: ControlHandle,
     provider: Arc<Provider>,
@@ -406,7 +406,7 @@ async fn run_server(
     result
 }
 
-fn spawn_cache_sweeper(cache: Arc<ResultCache>) -> JoinHandle<()> {
+fn spawn_cache_sweeper(cache: Arc<UnitCache>) -> JoinHandle<()> {
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(60));
         loop {
@@ -420,7 +420,7 @@ fn bind_task_service(
     socket: &std::path::Path,
     coordinator: Arc<Coordinator>,
     task_queue: Arc<TaskQueue>,
-    cache: Arc<ResultCache>,
+    cache: Arc<UnitCache>,
     workspace: Arc<Workspace>,
 ) -> Option<JoinHandle<()>> {
     match local_task::bind(socket) {
@@ -476,9 +476,9 @@ fn fallback_sample() -> CapacitySample {
     }
 }
 
-fn open_cache(config: &ServiceConfig) -> Arc<ResultCache> {
+fn open_cache(config: &ServiceConfig) -> Arc<UnitCache> {
     let cache_dir = config.cache_dir();
-    match ResultCache::open(
+    match UnitCache::open(
         &cache_dir,
         config.cache.result_cache_mb.saturating_mul(1024 * 1024),
     ) {
@@ -502,7 +502,7 @@ fn open_cache(config: &ServiceConfig) -> Arc<ResultCache> {
                 format!("{}: {error}", cache_dir.display()),
             )
             .emit();
-            Arc::new(ResultCache::disabled(cache_dir))
+            Arc::new(UnitCache::disabled(cache_dir))
         }
     }
 }

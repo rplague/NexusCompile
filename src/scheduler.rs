@@ -8,15 +8,15 @@ use tokio::sync::{Notify, oneshot, watch};
 use tokio::task::JoinSet;
 use tokio::time::sleep;
 
-use crate::compile::bundle::TaskJob;
+use crate::compile::plan::TaskJob;
 use crate::compile::{TaskError, TaskResult};
-use crate::compile_protocol::{ErrorCode, LeaseId, TaskId};
+use crate::compile_protocol::{ErrorCode, LeaseId, UnitHash};
 use crate::remote::{Coordinator, LocalAdmission};
 
 /// Where a queued task came from.
 pub enum TaskOrigin {
     Local,
-    Remote { task_id: TaskId, lease_id: LeaseId },
+    Remote { unit: UnitHash, lease_id: LeaseId },
 }
 
 /// How the scheduler returns a result.
@@ -70,14 +70,14 @@ impl TaskQueue {
         self.notify.notified().await;
     }
 
-    pub fn contains(&self, task_id: TaskId, lease_id: LeaseId) -> bool {
+    pub fn contains(&self, unit: UnitHash, lease_id: LeaseId) -> bool {
         self.lock().iter().any(|task| {
             matches!(
                 &task.origin,
                 TaskOrigin::Remote {
-                    task_id: queued_task,
+                    unit: queued_task,
                     lease_id: queued_lease,
-                } if *queued_task == task_id && *queued_lease == lease_id
+                } if *queued_task == unit && *queued_lease == lease_id
             )
         })
     }
@@ -206,7 +206,7 @@ impl TaskScheduler {
     fn dispatch_remote(self: Arc<Self>, task: QueuedTask, jobs: &mut JoinSet<()>) {
         let QueuedTask {
             job,
-            origin: TaskOrigin::Remote { task_id, lease_id },
+            origin: TaskOrigin::Remote { unit, lease_id },
             rustc,
             ..
         } = task
@@ -214,9 +214,9 @@ impl TaskScheduler {
             return;
         };
 
-        if !self.coordinator.task_is_queued(task_id, lease_id) {
+        if !self.coordinator.task_is_queued(unit, lease_id) {
             self.coordinator.fail_remote_queued(
-                task_id,
+                unit,
                 ErrorCode::InvalidState,
                 "remote task is not queued",
             );
@@ -225,7 +225,7 @@ impl TaskScheduler {
 
         let Some(rustc) = rustc.or_else(|| self.coordinator.local_rustc(&job)) else {
             self.coordinator.fail_remote_queued(
-                task_id,
+                unit,
                 ErrorCode::Rejected,
                 "toolchain unavailable",
             );
@@ -235,7 +235,7 @@ impl TaskScheduler {
         let coordinator = self.coordinator.clone();
         jobs.spawn(async move {
             match coordinator
-                .start_remote_local(job, task_id, lease_id, rustc)
+                .start_remote_local(job, unit, lease_id, rustc)
                 .await
             {
                 Ok(handle) => {
@@ -243,7 +243,7 @@ impl TaskScheduler {
                 }
                 Err(_) => {
                     coordinator.fail_remote_queued(
-                        task_id,
+                        unit,
                         ErrorCode::Busy,
                         "local capacity unavailable",
                     );
@@ -259,9 +259,9 @@ impl TaskScheduler {
                     let _ = reply.send(Err(TaskError::new("shutdown", "task scheduler stopped")));
                 }
             }
-            TaskOrigin::Remote { task_id, .. } => {
+            TaskOrigin::Remote { unit, .. } => {
                 self.coordinator.fail_remote_queued(
-                    task_id,
+                    unit,
                     ErrorCode::Internal,
                     "scheduler shutdown",
                 );

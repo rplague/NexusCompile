@@ -5,11 +5,11 @@ use std::fs;
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use crate::capacity::CapacitySnapshot;
-use crate::compile::bundle::TaskJob;
-use crate::compile::cache::ResultCache;
+use crate::compile::plan::TaskJob;
+use crate::compile::unit_cache::UnitCache;
 use crate::compile::hash::hex_hash;
 use crate::compile_protocol::{
-    AppRequest, AppResponse, ErrorCode, Hash32, LeaseId, OutputRef, PeerId, TaskId, TaskState,
+    AppRequest, AppResponse, ErrorCode, Hash32, LeaseId, ArtifactRef, PeerId, UnitHash, TaskState,
     ToolchainCapability,
 };
 use crate::log::{LogLevel, LogStruct};
@@ -31,7 +31,7 @@ pub const LEASE_TTL_MS: u64 = 10 * 60 * 1000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Lease {
-    pub task_id: TaskId,
+    pub unit: UnitHash,
     pub expires_at_ms: u64,
 }
 
@@ -39,7 +39,7 @@ pub struct Lease {
 pub struct TaskEntry {
     pub consumer: PeerId,
     pub lease_id: LeaseId,
-    pub input_manifest: Hash32,
+    pub plan_hash: Hash32,
     pub toolchain_id: String,
     pub target: String,
     pub state: TaskState,
@@ -52,7 +52,7 @@ struct Inner {
     free_slots: u32,
     capabilities: Vec<ToolchainCapability>,
     subscriptions: HashMap<PeerId, Subscription>,
-    tasks: HashMap<TaskId, TaskEntry>,
+    tasks: HashMap<UnitHash, TaskEntry>,
     leases: HashMap<LeaseId, Lease>,
 }
 
@@ -235,9 +235,9 @@ impl Provider {
     pub fn reserve(
         &self,
         consumer: PeerId,
-        task_id: TaskId,
+        unit: UnitHash,
         slots: u32,
-        input_manifest: Hash32,
+        plan_hash: Hash32,
         toolchain_id: String,
         target: String,
     ) -> AppResponse {
@@ -249,17 +249,17 @@ impl Provider {
         }
 
         let mut inner = self.write();
-        if let Some(existing) = inner.tasks.get(&task_id).cloned() {
+        if let Some(existing) = inner.tasks.get(&unit).cloned() {
             match &existing.state {
                 TaskState::Queued | TaskState::Running => {
                     return AppResponse::Granted {
-                        task_id,
+                        unit,
                         lease_id: existing.lease_id,
                     };
                 }
                 _ => {
-                    inner.tasks.remove(&task_id);
-                    inner.leases.retain(|_, lease| lease.task_id != task_id);
+                    inner.tasks.remove(&unit);
+                    inner.leases.retain(|_, lease| lease.unit != unit);
                 }
             }
         }
@@ -270,25 +270,25 @@ impl Provider {
             };
         }
 
-        let lease_id = new_lease(&mut inner, task_id);
+        let lease_id = new_lease(&mut inner, unit);
         inner.tasks.insert(
-            task_id,
+            unit,
             TaskEntry {
                 consumer,
                 lease_id,
-                input_manifest,
+                plan_hash,
                 toolchain_id,
                 target,
                 state: TaskState::Queued,
             },
         );
 
-        AppResponse::Granted { task_id, lease_id }
+        AppResponse::Granted { unit, lease_id }
     }
 
-    pub fn task_ready(&self, task_id: TaskId, lease_id: LeaseId) -> AppResponse {
+    pub fn task_ready(&self, unit: UnitHash, lease_id: LeaseId) -> AppResponse {
         let mut inner = self.write();
-        let Some(entry) = inner.tasks.get_mut(&task_id) else {
+        let Some(entry) = inner.tasks.get_mut(&unit) else {
             return AppResponse::error(ErrorCode::NotFound, "unknown task");
         };
         if entry.lease_id != lease_id {
@@ -305,20 +305,20 @@ impl Provider {
         }
     }
 
-    pub fn task_entry(&self, task_id: &TaskId) -> Option<TaskEntry> {
-        self.read().tasks.get(task_id).cloned()
+    pub fn task_entry(&self, unit: &UnitHash) -> Option<TaskEntry> {
+        self.read().tasks.get(unit).cloned()
     }
 
-    pub fn discard_task(&self, task_id: TaskId) {
+    pub fn discard_task(&self, unit: UnitHash) {
         let mut inner = self.write();
-        inner.tasks.remove(&task_id);
-        inner.leases.retain(|_, lease| lease.task_id != task_id);
+        inner.tasks.remove(&unit);
+        inner.leases.retain(|_, lease| lease.unit != unit);
     }
 
     /// Create a lease for a result served from cache, independent of a task.
-    pub fn create_lease(&self, task_id: TaskId) -> LeaseId {
+    pub fn create_lease(&self, unit: UnitHash) -> LeaseId {
         let mut inner = self.write();
-        new_lease(&mut inner, task_id)
+        new_lease(&mut inner, unit)
     }
 
     /// Drop expired leases. A finished task is removed once no lease remains.
@@ -332,28 +332,28 @@ impl Provider {
             .collect();
         for lease_id in expired {
             if let Some(lease) = inner.leases.remove(&lease_id)
-                && !inner.leases.values().any(|l| l.task_id == lease.task_id)
-                && inner.tasks.get(&lease.task_id).is_some_and(|entry| {
+                && !inner.leases.values().any(|l| l.unit == lease.unit)
+                && inner.tasks.get(&lease.unit).is_some_and(|entry| {
                     matches!(entry.state, TaskState::Done { .. } | TaskState::Queued)
                 })
             {
-                inner.tasks.remove(&lease.task_id);
+                inner.tasks.remove(&lease.unit);
             }
         }
     }
 
-    pub fn lease_count_for(&self, task_id: TaskId) -> u32 {
+    pub fn lease_count_for(&self, unit: UnitHash) -> u32 {
         self.read()
             .leases
             .values()
-            .filter(|lease| lease.task_id == task_id)
+            .filter(|lease| lease.unit == unit)
             .count()
             .try_into()
             .unwrap_or(u32::MAX)
     }
 
-    pub fn status(&self, task_id: TaskId) -> AppResponse {
-        match self.read().tasks.get(&task_id) {
+    pub fn status(&self, unit: UnitHash) -> AppResponse {
+        match self.read().tasks.get(&unit) {
             Some(entry) => AppResponse::TaskStatus {
                 state: entry.state.clone(),
             },
@@ -361,43 +361,43 @@ impl Provider {
         }
     }
 
-    pub fn cancel(&self, task_id: TaskId) -> AppResponse {
+    pub fn cancel(&self, unit: UnitHash) -> AppResponse {
         let mut inner = self.write();
-        let Some(entry) = inner.tasks.get_mut(&task_id) else {
+        let Some(entry) = inner.tasks.get_mut(&unit) else {
             return AppResponse::error(ErrorCode::NotFound, "unknown task");
         };
 
         if matches!(entry.state, TaskState::Queued | TaskState::Running) {
             entry.state = TaskState::Cancelled;
         }
-        inner.leases.retain(|_, lease| lease.task_id != task_id);
+        inner.leases.retain(|_, lease| lease.unit != unit);
         AppResponse::Ack
     }
 
-    pub fn result_ack(&self, lease_id: LeaseId) -> Option<TaskId> {
+    pub fn result_ack(&self, lease_id: LeaseId) -> Option<UnitHash> {
         let mut inner = self.write();
         let lease = inner.leases.remove(&lease_id)?;
-        let task_id = lease.task_id;
-        let remove = !inner.leases.values().any(|l| l.task_id == task_id)
+        let unit = lease.unit;
+        let remove = !inner.leases.values().any(|l| l.unit == unit)
             && inner
                 .tasks
-                .get(&task_id)
+                .get(&unit)
                 .is_some_and(|entry| matches!(entry.state, TaskState::Done { .. }));
         if remove {
-            inner.tasks.remove(&task_id);
+            inner.tasks.remove(&unit);
         }
-        Some(task_id)
+        Some(unit)
     }
 
-    pub fn complete_task(&self, task_id: TaskId, outputs: Vec<OutputRef>) -> AppResponse {
+    pub fn complete_task(&self, unit: UnitHash, artifacts: Vec<ArtifactRef>) -> AppResponse {
         let mut inner = self.write();
-        let Some(entry) = inner.tasks.get_mut(&task_id) else {
+        let Some(entry) = inner.tasks.get_mut(&unit) else {
             return AppResponse::error(ErrorCode::NotFound, "unknown task");
         };
 
         match entry.state {
             TaskState::Queued | TaskState::Running => {
-                entry.state = TaskState::Done { outputs };
+                entry.state = TaskState::Done { artifacts };
                 AppResponse::Ack
             }
             _ => AppResponse::error(ErrorCode::InvalidState, "task is not running"),
@@ -406,23 +406,23 @@ impl Provider {
 
     pub fn fail_task(
         &self,
-        task_id: TaskId,
+        unit: UnitHash,
         code: ErrorCode,
         message: impl Into<String>,
     ) -> AppResponse {
-        self.fail_task_with_logs(task_id, code, message, Vec::new(), Vec::new())
+        self.fail_task_with_logs(unit, code, message, Vec::new(), Vec::new())
     }
 
     pub fn fail_task_with_logs(
         &self,
-        task_id: TaskId,
+        unit: UnitHash,
         code: ErrorCode,
         message: impl Into<String>,
         stdout: Vec<u8>,
         stderr: Vec<u8>,
     ) -> AppResponse {
         let mut inner = self.write();
-        let Some(entry) = inner.tasks.get_mut(&task_id) else {
+        let Some(entry) = inner.tasks.get_mut(&unit) else {
             return AppResponse::error(ErrorCode::NotFound, "unknown task");
         };
 
@@ -434,7 +434,7 @@ impl Provider {
                     stdout,
                     stderr,
                 };
-                inner.leases.retain(|_, lease| lease.task_id != task_id);
+                inner.leases.retain(|_, lease| lease.unit != unit);
                 AppResponse::Ack
             }
             _ => AppResponse::error(ErrorCode::InvalidState, "task is not running"),
@@ -460,12 +460,12 @@ fn active_slot_count(inner: &Inner) -> u32 {
         .unwrap_or(u32::MAX)
 }
 
-fn new_lease(inner: &mut Inner, task_id: TaskId) -> LeaseId {
+fn new_lease(inner: &mut Inner, unit: UnitHash) -> LeaseId {
     let lease_id = LeaseId::new();
     inner.leases.insert(
         lease_id,
         Lease {
-            task_id,
+            unit,
             expires_at_ms: now_ms().saturating_add(LEASE_TTL_MS),
         },
     );
@@ -474,7 +474,7 @@ fn new_lease(inner: &mut Inner, task_id: TaskId) -> LeaseId {
 
 pub fn spawn_task(
     provider: Arc<Provider>,
-    cache: Arc<ResultCache>,
+    cache: Arc<UnitCache>,
     workspace: Arc<Workspace>,
     job: TaskJob,
     rustc: String,
@@ -486,14 +486,14 @@ pub fn spawn_task(
 
 fn run_task_blocking(
     provider: Arc<Provider>,
-    cache: Arc<ResultCache>,
+    cache: Arc<UnitCache>,
     workspace: Arc<Workspace>,
     job: TaskJob,
     rustc: String,
 ) {
-    let task_id = TaskId(job.task_id);
-    let task_dir = workspace.task_dir(&task_id.0);
-    let digest_prefix = &hex_hash(&task_id.0)[..8];
+    let unit = job.unit;
+    let task_dir = workspace.unit_dir(&unit);
+    let digest_prefix = &hex_hash(&unit.0)[..8];
     LogStruct::new(
         LogLevel::Debug,
         "远端任务开始",
@@ -507,7 +507,7 @@ fn run_task_blocking(
             format!("action={digest_prefix}: {message}"),
         )
         .emit();
-        provider.fail_task_with_logs(task_id, code, message, stdout, stderr);
+        provider.fail_task_with_logs(unit, code, message, stdout, stderr);
         let _ = fs::remove_dir_all(&task_dir);
     };
 
@@ -548,7 +548,7 @@ fn run_task_blocking(
         format!("action={digest_prefix}"),
     )
     .emit();
-    provider.complete_task(task_id, result.outputs);
+    provider.complete_task(unit, result.artifacts);
 }
 
 #[cfg(test)]
@@ -560,8 +560,8 @@ mod tests {
         PeerId::new(value)
     }
 
-    fn task(value: u8) -> TaskId {
-        TaskId(Hash32([value; 32]))
+    fn task(value: u8) -> UnitHash {
+        UnitHash(Hash32([value; 32]))
     }
 
     fn manifest(value: u8) -> Hash32 {
@@ -679,11 +679,11 @@ mod tests {
             }
         );
 
-        let output = OutputRef {
+        let output = ArtifactRef {
             path: "libdemo.rlib".into(),
-            hash: manifest(9),
             size: 10,
             mode: 0o644,
+            checksum: manifest(9),
         };
         assert_eq!(
             provider.complete_task(id, vec![output.clone()]),
@@ -694,7 +694,7 @@ mod tests {
             provider.status(id),
             AppResponse::TaskStatus {
                 state: TaskState::Done {
-                    outputs: vec![output]
+                    artifacts: vec![output]
                 }
             }
         );
@@ -745,11 +745,11 @@ mod tests {
             other => panic!("expected granted, got {other:?}"),
         };
         assert_eq!(provider.task_ready(id, lease_one), AppResponse::Ack);
-        let output = OutputRef {
+        let output = ArtifactRef {
             path: "libdemo.rlib".into(),
-            hash: manifest(9),
             size: 10,
             mode: 0o644,
+            checksum: manifest(9),
         };
         provider.complete_task(id, vec![output]);
 

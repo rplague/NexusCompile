@@ -10,11 +10,11 @@ use std::time::Duration;
 use tokio::net::{UnixListener, UnixStream};
 use tokio::runtime::Handle;
 
-use crate::compile::bundle::TaskJob;
-use crate::compile::cache::ResultCache;
+use crate::compile::plan::TaskJob;
 use crate::compile::hash::hex_hash;
+use crate::compile::unit_cache::UnitCache;
 use crate::compile::{TaskError, TaskResult};
-use crate::compile_protocol::Hash32;
+use crate::compile_protocol::{ArtifactRef, Hash32, UnitHash};
 use crate::local_task_protocol;
 use crate::local_task_protocol::{
     LOCAL_TASK_PROTOCOL_VERSION, LocalTaskRequest, LocalTaskRequestBody, LocalTaskResponse,
@@ -22,7 +22,8 @@ use crate::local_task_protocol::{
 };
 use crate::log::{LogLevel, LogStruct, log_task_error};
 use crate::remote::Coordinator;
-use crate::scheduler::{QueuedTask, TaskOrigin, TaskQueue, TaskReply};
+use crate::scheduler::{QueuedTask, TaskOrigin, TaskReply, TaskQueue};
+use crate::util::path::safe_relative;
 use crate::workspace::Workspace;
 
 const SOCKET_READ_TIMEOUT: Duration = Duration::from_secs(3600);
@@ -64,7 +65,7 @@ pub async fn run(
     listener: UnixListener,
     coordinator: Arc<Coordinator>,
     task_queue: Arc<TaskQueue>,
-    cache: Arc<ResultCache>,
+    cache: Arc<UnitCache>,
     workspace: Arc<Workspace>,
     handle: Handle,
 ) {
@@ -99,14 +100,14 @@ pub async fn run(
 }
 
 struct Session {
-    task_id: Hash32,
+    unit: UnitHash,
     task_dir: PathBuf,
-    bundle_path: PathBuf,
-    bundle_hash: Hash32,
-    bundle_len: u64,
+    plan_path: PathBuf,
+    plan_hash: Hash32,
+    plan_len: u64,
     toolchain_id: String,
     target: String,
-    bundle: File,
+    plan: File,
     received: u64,
 }
 
@@ -114,7 +115,7 @@ fn handle_stream(
     stream: UnixStream,
     coordinator: Arc<Coordinator>,
     task_queue: Arc<TaskQueue>,
-    cache: Arc<ResultCache>,
+    cache: Arc<UnitCache>,
     workspace: Arc<Workspace>,
     handle: Handle,
 ) -> io::Result<()> {
@@ -132,20 +133,20 @@ fn handle_stream(
         }
 
         match request.body {
-            LocalTaskRequestBody::Probe { task_id } => {
-                let outputs = cache
-                    .lookup(&task_id)
-                    .or_else(|| handle.block_on(coordinator.import_cached(task_id)));
-                let body = match outputs {
-                    Some(outputs) => LocalTaskResponseBody::Hit { outputs },
+            LocalTaskRequestBody::UnitLookup { unit } => {
+                let artifacts = cache
+                    .lookup(&unit)
+                    .or_else(|| handle.block_on(coordinator.import_unit(unit)));
+                let body = match artifacts {
+                    Some(artifacts) => LocalTaskResponseBody::Hit { artifacts },
                     None => LocalTaskResponseBody::Miss,
                 };
                 local_task_protocol::write_message(&mut stream, &LocalTaskResponse::new(body))?;
             }
             LocalTaskRequestBody::Start {
-                task_id,
-                bundle_hash,
-                bundle_len,
+                unit,
+                plan_hash,
+                plan_len,
                 toolchain_id,
                 target,
             } => {
@@ -157,24 +158,24 @@ fn handle_stream(
                     return Ok(());
                 }
                 let task_dir = workspace
-                    .staging_dir(&task_id)
+                    .staging_dir(&unit)
                     .map_err(|error| io::Error::other(error.to_string()))?;
-                let bundle_path = task_dir.join("bundle");
-                let bundle = OpenOptions::new()
+                let plan_path = task_dir.join("plan");
+                let plan = OpenOptions::new()
                     .create(true)
                     .truncate(true)
                     .write(true)
                     .read(true)
-                    .open(&bundle_path)?;
+                    .open(&plan_path)?;
                 session = Some(Session {
-                    task_id,
+                    unit,
                     task_dir,
-                    bundle_path,
-                    bundle_hash,
-                    bundle_len,
+                    plan_path,
+                    plan_hash,
+                    plan_len,
                     toolchain_id,
                     target,
-                    bundle,
+                    plan,
                     received: 0,
                 });
                 local_task_protocol::write_message(
@@ -183,7 +184,7 @@ fn handle_stream(
                 )?;
             }
             LocalTaskRequestBody::Chunk {
-                task_id,
+                unit,
                 offset,
                 data,
             } => {
@@ -194,7 +195,7 @@ fn handle_stream(
                     )?;
                     return Ok(());
                 };
-                if current.task_id != task_id {
+                if current.unit != unit {
                     local_task_protocol::write_message(
                         &mut stream,
                         &LocalTaskResponse::error("invalid_state", "task id mismatch"),
@@ -209,22 +210,22 @@ fn handle_stream(
                     return Ok(());
                 }
                 let next = current.received.saturating_add(data.len() as u64);
-                if next > current.bundle_len {
+                if next > current.plan_len {
                     local_task_protocol::write_message(
                         &mut stream,
                         &LocalTaskResponse::error("invalid_state", "bundle chunk overflow"),
                     )?;
                     return Ok(());
                 }
-                current.bundle.seek(SeekFrom::Start(offset))?;
-                current.bundle.write_all(&data)?;
+                current.plan.seek(SeekFrom::Start(offset))?;
+                current.plan.write_all(&data)?;
                 current.received = next;
                 local_task_protocol::write_message(
                     &mut stream,
                     &LocalTaskResponse::new(LocalTaskResponseBody::Ack),
                 )?;
             }
-            LocalTaskRequestBody::Ready { task_id } => {
+            LocalTaskRequestBody::Ready { unit } => {
                 let Some(current) = session.take() else {
                     local_task_protocol::write_message(
                         &mut stream,
@@ -232,14 +233,14 @@ fn handle_stream(
                     )?;
                     return Ok(());
                 };
-                if current.task_id != task_id {
+                if current.unit != unit {
                     local_task_protocol::write_message(
                         &mut stream,
                         &LocalTaskResponse::error("invalid_state", "task id mismatch"),
                     )?;
                     return Ok(());
                 }
-                if current.received != current.bundle_len {
+                if current.received != current.plan_len {
                     local_task_protocol::write_message(
                         &mut stream,
                         &LocalTaskResponse::error("invalid_state", "incomplete bundle"),
@@ -248,20 +249,20 @@ fn handle_stream(
                 }
                 let response = process_task(&task_queue, &handle, &current);
                 if let LocalTaskResponseBody::Error { code, message } = &response.body {
-                    log_task_error("local-task", &hex_hash(&current.task_id), code, message);
+                    log_task_error("local-task", &hex_hash(&current.unit.0), code, message);
                 }
                 local_task_protocol::write_message(&mut stream, &response)?;
                 if matches!(response.body, LocalTaskResponseBody::Done { .. }) {
                     // Keep the task directory until the wrapper acknowledges.
                     session = Some(Session {
-                        task_id: current.task_id,
+                        unit: current.unit,
                         task_dir: current.task_dir,
-                        bundle_path: current.bundle_path,
-                        bundle_hash: current.bundle_hash,
-                        bundle_len: current.bundle_len,
+                        plan_path: current.plan_path,
+                        plan_hash: current.plan_hash,
+                        plan_len: current.plan_len,
                         toolchain_id: current.toolchain_id,
                         target: current.target,
-                        bundle: current.bundle,
+                        plan: current.plan,
                         received: current.received,
                     });
                 } else {
@@ -269,14 +270,14 @@ fn handle_stream(
                     return Ok(());
                 }
             }
-            LocalTaskRequestBody::Output {
-                task_id,
-                hash,
+            LocalTaskRequestBody::Artifact {
+                unit,
+                path,
                 offset,
                 len,
             } => {
                 if let Some(current) = session.as_ref()
-                    && current.task_id != task_id
+                    && current.unit != unit
                 {
                     local_task_protocol::write_message(
                         &mut stream,
@@ -284,12 +285,13 @@ fn handle_stream(
                     )?;
                     return Ok(());
                 }
-                match cache.read_chunk(&hash, offset, len as usize) {
+                match cache.store().read_chunk(&unit, &path, offset, len as usize) {
                     Ok(data) => {
                         local_task_protocol::write_message(
                             &mut stream,
                             &LocalTaskResponse::new(LocalTaskResponseBody::Chunk {
-                                hash,
+                                unit,
+                                path,
                                 offset,
                                 data,
                             }),
@@ -304,9 +306,25 @@ fn handle_stream(
                     }
                 }
             }
-            LocalTaskRequestBody::Ack { task_id } => {
+            LocalTaskRequestBody::UnitUpload {
+                unit,
+                path,
+                offset,
+                done,
+                mode,
+                data,
+            } => {
+                let body = match upload_artifact(
+                    &cache, &workspace, unit, &path, offset, done, mode, &data,
+                ) {
+                    Ok(()) => LocalTaskResponse::new(LocalTaskResponseBody::Ack),
+                    Err(message) => LocalTaskResponse::error("upload_error", message),
+                };
+                local_task_protocol::write_message(&mut stream, &body)?;
+            }
+            LocalTaskRequestBody::Ack { unit } => {
                 if let Some(current) = session.take() {
-                    if current.task_id != task_id {
+                    if current.unit != unit {
                         local_task_protocol::write_message(
                             &mut stream,
                             &LocalTaskResponse::error("invalid_state", "task id mismatch"),
@@ -325,16 +343,75 @@ fn handle_stream(
     }
 }
 
+/// Cap for one uploaded artifact.
+const UPLOAD_MAX_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Assemble one uploaded artifact and register it under its producing unit.
+fn upload_artifact(
+    cache: &UnitCache,
+    workspace: &Workspace,
+    unit: UnitHash,
+    path: &str,
+    offset: u64,
+    done: bool,
+    mode: u32,
+    data: &[u8],
+) -> Result<(), String> {
+    if safe_relative(path).is_none() {
+        return Err("unsafe artifact path".to_string());
+    }
+    let end = offset
+        .checked_add(data.len() as u64)
+        .ok_or_else(|| "uploaded artifact is too large".to_string())?;
+    if end > UPLOAD_MAX_BYTES {
+        return Err("uploaded artifact is too large".to_string());
+    }
+
+    let dir = workspace.root().join("upload").join(hex_hash(&unit.0));
+    fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
+    let staged = dir.join(hex_hash(&crate::compile::hash::hash_bytes(path.as_bytes())));
+    let mut file = OpenOptions::new()
+        .create(true)
+        .truncate(offset == 0)
+        .write(true)
+        .open(&staged)
+        .map_err(|error| error.to_string())?;
+    file.seek(SeekFrom::Start(offset))
+        .and_then(|_| file.write_all(data))
+        .map_err(|error| error.to_string())?;
+    if !done {
+        return Ok(());
+    }
+    drop(file);
+
+    let stored = cache
+        .store()
+        .put_file(&unit, path, &staged)
+        .map_err(|error| error.to_string())?;
+    let _ = fs::remove_file(&staged);
+    cache
+        .record_artifact(
+            unit,
+            ArtifactRef {
+                path: path.to_string(),
+                size: stored.size,
+                mode,
+                checksum: stored.checksum,
+            },
+        )
+        .map_err(|error| error.to_string())
+}
+
 fn process_task(
     task_queue: &Arc<TaskQueue>,
     handle: &Handle,
     session: &Session,
 ) -> LocalTaskResponse {
-    let job = match TaskJob::from_bundle_file(
-        &session.bundle_path,
-        session.task_id,
-        session.bundle_hash,
-        session.bundle_len,
+    let job = match TaskJob::from_plan_file(
+        &session.plan_path,
+        session.unit,
+        session.plan_hash,
+        session.plan_len,
         session.task_dir.join("work"),
         session.toolchain_id.clone(),
         session.target.clone(),
@@ -367,8 +444,77 @@ fn task_result_to_local_response(result: Result<TaskResult, TaskError>) -> Local
             })
         }
         Ok(result) => LocalTaskResponse::new(LocalTaskResponseBody::Done {
-            outputs: result.outputs,
+            artifacts: result.artifacts,
         }),
         Err(error) => LocalTaskResponse::error(error.code, error.message),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::compile::hash::hash_bytes;
+    use crate::test_support::TempDir;
+
+    fn context(root: &TempDir) -> (UnitCache, Workspace) {
+        (
+            UnitCache::open(root.join("cache"), 64 * 1024 * 1024).unwrap(),
+            Workspace::new(root.join("ws")),
+        )
+    }
+
+    #[test]
+    fn upload_registers_artifact_under_its_unit() {
+        let root = TempDir::new("upload-store");
+        let (cache, workspace) = context(&root);
+        let unit = UnitHash(Hash32([7; 32]));
+        let data = b"proc macro artifact";
+
+        upload_artifact(&cache, &workspace, unit, "libprobe.so", 0, true, 0o755, data).unwrap();
+
+        assert!(cache.store().has(&unit, "libprobe.so"));
+        let artifacts = cache.lookup(&unit).unwrap();
+        assert_eq!(artifacts.len(), 1);
+        assert_eq!(artifacts[0].mode, 0o755);
+        assert_eq!(artifacts[0].checksum, hash_bytes(data));
+    }
+
+    #[test]
+    fn upload_is_assembled_from_chunks() {
+        let root = TempDir::new("upload-chunks");
+        let (cache, workspace) = context(&root);
+        let unit = UnitHash(Hash32([8; 32]));
+
+        upload_artifact(&cache, &workspace, unit, "libdemo.rlib", 0, false, 0o644, b"abc")
+            .unwrap();
+        upload_artifact(&cache, &workspace, unit, "libdemo.rlib", 3, true, 0o644, b"def")
+            .unwrap();
+
+        let artifacts = cache.lookup(&unit).unwrap();
+        assert_eq!(artifacts[0].size, 6);
+        assert_eq!(
+            cache.store().read_chunk(&unit, "libdemo.rlib", 0, 6).unwrap(),
+            b"abcdef"
+        );
+    }
+
+    #[test]
+    fn upload_rejects_unsafe_path() {
+        let root = TempDir::new("upload-unsafe");
+        let (cache, workspace) = context(&root);
+
+        let error = upload_artifact(
+            &cache,
+            &workspace,
+            UnitHash(Hash32([9; 32])),
+            "../escape",
+            0,
+            true,
+            0o644,
+            b"data",
+        )
+        .unwrap_err();
+
+        assert!(error.contains("unsafe"), "error: {error}");
     }
 }

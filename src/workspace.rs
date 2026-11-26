@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
 use crate::compile::hash::hex_hash;
-use crate::compile_protocol::Hash32;
+use crate::compile_protocol::UnitHash;
 
 #[derive(Debug, Clone)]
 pub struct Workspace {
@@ -23,22 +23,22 @@ impl Workspace {
         &self.root
     }
 
-    pub fn task_dir(&self, action_digest: &Hash32) -> PathBuf {
-        self.root.join("work").join(hex_hash(action_digest))
+    pub fn unit_dir(&self, unit: &UnitHash) -> PathBuf {
+        self.root.join("work").join(hex_hash(&unit.0))
     }
 
-    pub fn staging_dir(&self, action_digest: &Hash32) -> io::Result<PathBuf> {
+    pub fn staging_dir(&self, unit: &UnitHash) -> io::Result<PathBuf> {
         let dir = self
             .root
             .join("staging")
-            .join(hex_hash(action_digest))
+            .join(hex_hash(&unit.0))
             .join(Uuid::new_v4().to_string());
         fs::create_dir_all(&dir)?;
         Ok(dir)
     }
 
-    pub fn remove_task_dir(&self, action_digest: &Hash32) {
-        let _ = fs::remove_dir_all(self.task_dir(action_digest));
+    pub fn remove_unit_dir(&self, unit: &UnitHash) {
+        let _ = fs::remove_dir_all(self.unit_dir(unit));
     }
 
     /// Remove stale staging directories; call once at startup.

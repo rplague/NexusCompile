@@ -54,7 +54,7 @@ pub struct RustcArgs {
     pub cfgs: Vec<String>,
 }
 
-/// One file that belongs to the unit, with its bundle-relative logical path.
+/// One file that belongs to the unit, with its plan-relative logical path.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SpecFile {
     pub logical: String,
@@ -68,7 +68,7 @@ pub enum Unresolved {
     NonLiteralInclude { file: PathBuf, line: usize },
     /// A module-level macro invocation; it may expand to `mod` / `include!`.
     ModuleLevelMacro { file: PathBuf, line: usize },
-    /// A file that is outside the workspace, so it has no bundle path.
+    /// A file that is outside the workspace, so it has no plan path.
     OutsideWorkspace { file: PathBuf },
 }
 
@@ -128,7 +128,7 @@ impl fmt::Display for UnitError {
 
 impl std::error::Error for UnitError {}
 
-/// Directory layout the logical bundle paths are derived from.
+/// Directory layout the logical plan paths are derived from.
 #[derive(Debug, Clone, Copy)]
 pub struct UnitLayout<'a> {
     /// Workspace root (`CARGO_MANIFEST_DIR` for the wrapper's cwd).

@@ -7,8 +7,8 @@ use std::time::Instant;
 
 use walkdir::WalkDir;
 
-use crate::compile::bundle::TaskJob;
-use crate::compile::cache::ResultCache;
+use crate::compile::plan::TaskJob;
+use crate::compile::unit_cache::UnitCache;
 use crate::compile::hash::hex_hash;
 use crate::compile::{TaskError, TaskResult, TaskSource};
 use crate::log::{LogLevel, LogStruct, log_compile_failure};
@@ -20,16 +20,16 @@ use crate::workspace::Workspace;
 pub fn execute_job(
     job: &TaskJob,
     rustc: &str,
-    cache: &ResultCache,
+    cache: &UnitCache,
     workspace: &Workspace,
     source: TaskSource,
 ) -> Result<TaskResult, TaskError> {
-    let digest_prefix = &hex_hash(&job.task_id)[..8];
-    let prepared_job = job.prepare(cache.cas())?;
+    let digest_prefix = &hex_hash(&job.unit.0)[..8];
+    let prepared_job = job.prepare(cache)?;
     let task = &prepared_job.prepared;
 
     let staging = workspace
-        .staging_dir(&job.task_id)
+        .staging_dir(&job.unit)
         .map_err(|error| TaskError::new("cache_error", error.to_string()))?;
     let staging_out = staging.join("out");
     if let Err(error) = fs::create_dir_all(&staging_out) {
@@ -82,7 +82,7 @@ pub fn execute_job(
     if exit_code != 0 {
         log_compile_failure(
             source.as_str(),
-            &hex_hash(&job.task_id),
+            &hex_hash(&job.unit.0),
             &prepared_job.manifest.crate_name,
             rustc,
             &task.cwd.to_string_lossy(),
@@ -93,19 +93,19 @@ pub fn execute_job(
             &output.stdout,
             &output.stderr,
             Some(&prepared_job.manifest),
-            Some(&job.bundle_hash),
-            Some(job.bundle_size),
+            Some(&job.plan_hash),
+            Some(job.plan_size),
             Some(prepared_job.file_count),
         );
         let _ = fs::remove_dir_all(&staging);
         return Ok(TaskResult {
-            action_digest: job.task_id,
+            unit: job.unit,
             exit_code,
             cache_hit: false,
             stdout: truncate_diagnostic(output.stdout),
             stderr: truncate_diagnostic(output.stderr),
             duration_ms,
-            outputs: Vec::new(),
+            artifacts: Vec::new(),
         });
     }
 
@@ -114,8 +114,8 @@ pub fn execute_job(
         return Err(TaskError::new("output_error", error.to_string()));
     }
 
-    let outputs = match cache.collect_outputs(&staging_out) {
-        Ok(outputs) if !outputs.is_empty() => outputs,
+    let artifacts = match cache.collect_artifacts(&job.unit, &staging_out) {
+        Ok(artifacts) if !artifacts.is_empty() => artifacts,
         Ok(_) => {
             let _ = fs::remove_dir_all(&staging);
             return Err(TaskError::new("output_error", "rustc produced no outputs"));
@@ -126,22 +126,22 @@ pub fn execute_job(
         }
     };
 
-    if let Err(error) = cache.materialize_outputs(&outputs, &task.out_dir) {
+    if let Err(error) = cache.materialize_artifacts(&job.unit, &artifacts, &task.out_dir) {
         let _ = fs::remove_dir_all(&staging);
         return Err(TaskError::new("output_error", error.to_string()));
     }
 
-    let _ = cache.store(job.task_id, outputs.clone());
+    let _ = cache.store_unit(job.unit, artifacts.clone());
     let _ = fs::remove_dir_all(&staging);
 
     Ok(TaskResult {
-        action_digest: job.task_id,
+        unit: job.unit,
         exit_code: 0,
         cache_hit: false,
         stdout: truncate_diagnostic(output.stdout),
         stderr: truncate_diagnostic(output.stderr),
         duration_ms,
-        outputs,
+        artifacts,
     })
 }
 

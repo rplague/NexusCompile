@@ -1,12 +1,12 @@
 //! Consumer-side remote task coordinator.
 
-use crate::compile::bundle::{PlanFile, TaskJob, TaskPlan, decode_plan};
-use crate::compile::cache::ResultCache;
+use crate::compile::plan::{TaskJob, TaskPlan, decode_plan};
+use crate::compile::unit_cache::UnitCache;
 use crate::compile::executor;
-use crate::compile::hash::{hash_bytes, hex_hash};
+use crate::compile::hash::hex_hash;
 use crate::compile::{TaskError, TaskResult, TaskSource};
 use crate::compile_protocol::{
-    AppRequest, AppResponse, ErrorCode, Hash32, LeaseId, OutputRef, PeerId, TaskId, TaskState,
+    AppRequest, AppResponse, ArtifactRef, ErrorCode, Hash32, LeaseId, PeerId, TaskState, UnitHash,
 };
 use crate::config::ServiceConfig;
 use crate::control::{self, ControlHandle};
@@ -17,19 +17,16 @@ use crate::workspace::Workspace;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use tokio::task::JoinSet;
 use tokio::time::{sleep, timeout};
 
 const CACHE_FETCH_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Concurrent unit-dependency fetches in flight.
-const PULL_WINDOW: usize = 4;
-/// Bytes requested per `BlobGet`.
-const PULL_CHUNK: u64 = 4 * 1024 * 1024;
-/// Deadline for a single `BlobGet`.
-const PULL_TIMEOUT: Duration = Duration::from_secs(60);
-/// Deadline for all fetches of one unit.
-const PULL_TOTAL: Duration = Duration::from_secs(300);
+/// Bytes requested per `ArtifactGet`.
+const ARTIFACT_CHUNK: u64 = 4 * 1024 * 1024;
+/// Deadline for a single `ArtifactGet`.
+const ARTIFACT_TIMEOUT: Duration = Duration::from_secs(60);
+/// Deadline for importing all missing dependency units of one task.
+const IMPORT_TOTAL: Duration = Duration::from_secs(300);
 
 /// 本地容量准入的结果。`Busy` 表示「现在没有 slot」，调用方应回队等待而不是失败。
 pub(crate) enum LocalAdmission {
@@ -40,7 +37,7 @@ pub(crate) enum LocalAdmission {
 pub struct Coordinator {
     provider: Arc<Provider>,
     consumer: Arc<Consumer>,
-    cache: Arc<ResultCache>,
+    cache: Arc<UnitCache>,
     workspace: Arc<Workspace>,
     control: ControlHandle,
     config: ServiceConfig,
@@ -50,7 +47,7 @@ impl Coordinator {
     pub fn new(
         provider: Arc<Provider>,
         consumer: Arc<Consumer>,
-        cache: Arc<ResultCache>,
+        cache: Arc<UnitCache>,
         workspace: Arc<Workspace>,
         control: ControlHandle,
         config: ServiceConfig,
@@ -65,9 +62,9 @@ impl Coordinator {
         }
     }
 
-    /// 远端缓存查询：按记录表逐个询问，命中即导入本地缓存。
-    pub(crate) async fn import_cached(&self, digest: Hash32) -> Option<Vec<OutputRef>> {
-        let providers = self.consumer.remote_cache_providers(&digest);
+    /// Import one unit from a peer that has it recorded as a source.
+    pub(crate) async fn import_unit(&self, unit: UnitHash) -> Option<Vec<ArtifactRef>> {
+        let providers = self.consumer.unit_sources_of(&unit);
         if providers.is_empty() {
             return None;
         }
@@ -79,14 +76,14 @@ impl Coordinator {
         );
 
         for provider in providers {
-            match transfer.fetch_cached(&provider, digest).await {
-                Ok(outputs) => return Some(outputs),
+            match transfer.fetch_unit(&provider, unit).await {
+                Ok(artifacts) => return Some(artifacts),
                 Err(error) => {
-                    self.consumer.remove_remote_cache(&digest, &provider);
+                    self.consumer.forget_unit_source(&unit, &provider);
                     LogStruct::new(
                         LogLevel::Debug,
                         "缓存",
-                        format!("remote cache miss provider={provider}: {error}"),
+                        format!("unit import miss provider={provider}: {error}"),
                     )
                     .emit();
                 }
@@ -146,13 +143,13 @@ impl Coordinator {
 
     /// 在调度线程内同步完成「判断 + 扣减」。
     pub(crate) fn admit_local(&self, job: &TaskJob) -> LocalAdmission {
-        let task_id = TaskId(job.task_id);
+        let unit = job.unit;
         let consumer = self.provider.provider_id();
         match self.provider.reserve(
             consumer,
-            task_id,
+            unit,
             job.requirements.slots,
-            job.bundle_hash,
+            job.plan_hash,
             job.requirements.toolchain.id.clone(),
             job.requirements.toolchain.target.clone(),
         ) {
@@ -160,7 +157,7 @@ impl Coordinator {
             AppResponse::Cached { .. } => {
                 // 本地缓存已在 process_task 查过且未命中，这个 Done 条目不可用；
                 // 丢掉它，下一轮重新编译，避免一直拿到同一个缓存答复。
-                self.provider.discard_task(task_id);
+                self.provider.discard_task(unit);
                 LocalAdmission::Busy
             }
             _ => LocalAdmission::Busy,
@@ -173,18 +170,28 @@ impl Coordinator {
         rustc: String,
         lease: LeaseId,
     ) -> Result<TaskResult, TaskError> {
-        let task_id = TaskId(job.task_id);
+        let unit = job.unit;
         if !matches!(
-            self.provider.task_ready(task_id, lease),
+            self.provider.task_ready(unit, lease),
             crate::compile_protocol::AppResponse::Ack
         ) {
             let _ = self.provider.fail_task(
-                task_id,
+                unit,
                 crate::compile_protocol::ErrorCode::Internal,
                 "local task was not ready",
             );
-            self.provider.discard_task(task_id);
+            self.provider.discard_task(unit);
             return Err(TaskError::new("reserve_error", "local task was not ready"));
+        }
+
+        if let Err(error) = self.import_local_deps(&job).await {
+            self.provider.fail_task(
+                unit,
+                crate::compile_protocol::ErrorCode::Internal,
+                error.message.clone(),
+            );
+            self.provider.discard_task(unit);
+            return Err(error);
         }
 
         let cache = self.cache.clone();
@@ -198,24 +205,24 @@ impl Coordinator {
         match &result {
             Ok(task_result) if task_result.exit_code == 0 => {
                 self.provider
-                    .complete_task(task_id, task_result.outputs.clone());
+                    .complete_task(unit, task_result.artifacts.clone());
                 self.provider.result_ack(lease);
             }
             Ok(task_result) => {
                 self.provider.fail_task(
-                    task_id,
+                    unit,
                     crate::compile_protocol::ErrorCode::Compile,
                     format!("rustc exited with {}", task_result.exit_code),
                 );
-                self.provider.discard_task(task_id);
+                self.provider.discard_task(unit);
             }
             Err(error) => {
                 self.provider.fail_task(
-                    task_id,
+                    unit,
                     crate::compile_protocol::ErrorCode::Internal,
                     error.message.clone(),
                 );
-                self.provider.discard_task(task_id);
+                self.provider.discard_task(unit);
             }
         }
 
@@ -228,8 +235,8 @@ impl Coordinator {
             .map(|resolved| resolved.rustc)
     }
 
-    pub(crate) fn task_is_queued(&self, task_id: TaskId, lease_id: LeaseId) -> bool {
-        self.provider.task_entry(&task_id).is_some_and(|entry| {
+    pub(crate) fn task_is_queued(&self, unit: UnitHash, lease_id: LeaseId) -> bool {
+        self.provider.task_entry(&unit).is_some_and(|entry| {
             entry.lease_id == lease_id && matches!(entry.state, TaskState::Queued)
         })
     }
@@ -237,27 +244,27 @@ impl Coordinator {
     pub(crate) async fn start_remote_local(
         &self,
         job: TaskJob,
-        task_id: TaskId,
+        unit: UnitHash,
         lease_id: LeaseId,
         rustc: String,
     ) -> Result<tokio::task::JoinHandle<()>, TaskError> {
         if !matches!(
-            self.provider.task_ready(task_id, lease_id),
+            self.provider.task_ready(unit, lease_id),
             crate::compile_protocol::AppResponse::Ack
         ) {
             return Err(TaskError::new("reserve_error", "remote task was not ready"));
         }
-        let plan = decode_plan(&job.bundle_bytes)
+        let plan = decode_plan(&job.plan_bytes)
             .map_err(|error| TaskError::new("plan_error", error))?;
-        let consumer = self
+        let requester = self
             .provider
-            .task_entry(&task_id)
+            .task_entry(&unit)
             .map(|entry| entry.consumer)
-            .ok_or_else(|| TaskError::new("pull_error", "task entry vanished"))?;
-        if let Err(error) = self.pull_missing(&plan, &consumer).await {
+            .ok_or_else(|| TaskError::new("unit_missing", "task entry vanished"))?;
+        if let Err(error) = self.import_missing_units(&plan, &requester).await {
             self.provider
-                .fail_task(task_id, ErrorCode::Internal, error.message.clone());
-            let _ = std::fs::remove_dir_all(self.workspace.task_dir(&task_id.0));
+                .fail_task(unit, ErrorCode::Internal, error.message.clone());
+            self.workspace.remove_unit_dir(&unit);
             return Err(error);
         }
         Ok(crate::pool::spawn_task(
@@ -269,57 +276,119 @@ impl Coordinator {
         ))
     }
 
-    /// Fetch the unit's dependency artifacts the provider does not have locally.
-    ///
-    /// Only missing artifacts are transferred; everything fetched is retained in
-    /// the provider's content-addressed cache, so later units hit it locally.
-    async fn pull_missing(&self, plan: &TaskPlan, consumer: &PeerId) -> Result<(), TaskError> {
-        let consumer = consumer.clone();
-        let missing: Vec<PlanFile> = plan
-            .deps
-            .iter()
-            .filter(|blob| !self.cache.cas().has(&blob.hash))
-            .cloned()
+    /// Import one unit from the recorded sources, then from the requester.
+    async fn import_unit_from(&self, unit: UnitHash, requester: &PeerId) -> bool {
+        let mut candidates: Vec<PeerId> = self
+            .consumer
+            .unit_sources_of(&unit)
+            .into_iter()
+            .filter(|peer| peer != requester)
             .collect();
-        let local_hits = plan.deps.len() - missing.len();
+        candidates.push(requester.clone());
+
+        let transfer = RemoteTransfer::new(
+            self.control.clone(),
+            self.cache.clone(),
+            self.config.service_name.clone(),
+        );
+
+        for provider in candidates {
+            match transfer.fetch_unit(&provider, unit).await {
+                Ok(_) => {
+                    self.consumer.record_unit_source(unit, &provider);
+                    return true;
+                }
+                Err(error) => {
+                    if provider != *requester {
+                        self.consumer.forget_unit_source(&unit, &provider);
+                    }
+                    LogStruct::new(
+                        LogLevel::Debug,
+                        "unit import",
+                        format!(
+                            "hash={} provider={provider} result=miss {error}",
+                            &hex_hash(&unit.0)[..8]
+                        ),
+                    )
+                    .emit();
+                }
+            }
+        }
+        false
+    }
+
+    /// Import dependency units a locally executed task is missing.
+    ///
+    /// The local path uses the same rule as the provider path: look in the local
+    /// store, then in the recorded sources, then fail with `unit_missing`.
+    async fn import_local_deps(&self, job: &TaskJob) -> Result<(), TaskError> {
+        let plan =
+            decode_plan(&job.plan_bytes).map_err(|error| TaskError::new("plan_error", error))?;
+        let mut seen = std::collections::HashSet::new();
+        for dep in &plan.deps {
+            if self.cache.has_unit(&dep.unit) || !seen.insert(dep.unit) {
+                continue;
+            }
+            if self.import_unit(dep.unit).await.is_some() {
+                continue;
+            }
+            return Err(TaskError::new(
+                "unit_missing",
+                format!("unit {} for {}", hex_hash(&dep.unit.0), dep.path),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Import every dependency unit this node does not hold yet.
+    ///
+    /// Dependencies are addressed by producing unit, so one import brings all
+    /// artifacts of that unit along with it.
+    async fn import_missing_units(
+        &self,
+        plan: &TaskPlan,
+        requester: &PeerId,
+    ) -> Result<(), TaskError> {
+        let mut seen = std::collections::HashSet::new();
+        let mut missing = Vec::new();
+        for dep in &plan.deps {
+            if !self.cache.has_unit(&dep.unit) && seen.insert(dep.unit) {
+                missing.push((dep.unit, dep.path.clone()));
+            }
+        }
         if missing.is_empty() {
             LogStruct::new(
                 LogLevel::Debug,
-                "unit pull",
-                format!("local_hits={local_hits} pulled_blobs=0 pulled_bytes=0"),
+                "unit import",
+                format!("deps={} imported=0", plan.deps.len()),
             )
             .emit();
             return Ok(());
         }
 
-        let deadline = Instant::now() + PULL_TOTAL;
-        let mut pulled_bytes = 0u64;
-        for batch in missing.chunks(PULL_WINDOW) {
-            let mut jobs = JoinSet::new();
-            for blob in batch {
-                let cache = self.cache.clone();
-                let control = self.control.clone();
-                let service = self.config.service_name.clone();
-                let consumer = consumer.clone();
-                let blob = blob.clone();
-                jobs.spawn(async move {
-                    pull_one(cache, control, service, consumer, blob, deadline).await
-                });
+        let deadline = Instant::now() + IMPORT_TOTAL;
+        let mut imported = 0usize;
+        for (unit, path) in &missing {
+            if Instant::now() >= deadline {
+                return Err(TaskError::new(
+                    "unit_missing",
+                    format!("import deadline reached for {}", hex_hash(&unit.0)),
+                ));
             }
-            while let Some(joined) = jobs.join_next().await {
-                let bytes = joined
-                    .map_err(|error| TaskError::new("pull_error", error.to_string()))??;
-                pulled_bytes += bytes;
+            if self.import_unit_from(*unit, requester).await {
+                imported += 1;
+                continue;
             }
+            return Err(TaskError::new(
+                "unit_missing",
+                format!("unit {} for {}", hex_hash(&unit.0), path),
+            ));
         }
 
         LogStruct::new(
             LogLevel::Debug,
-            "unit pull",
-            format!(
-                "local_hits={local_hits} pulled_blobs={} pulled_bytes={pulled_bytes}",
-                missing.len()
-            ),
+            "unit import",
+            format!("deps={} imported={imported}", plan.deps.len()),
         )
         .emit();
         Ok(())
@@ -327,13 +396,13 @@ impl Coordinator {
 
     pub(crate) fn fail_remote_queued(
         &self,
-        task_id: TaskId,
+        unit: UnitHash,
         code: crate::compile_protocol::ErrorCode,
         message: impl Into<String>,
     ) {
         let message = message.into();
-        self.provider.fail_task(task_id, code, message);
-        let _ = std::fs::remove_dir_all(self.workspace.task_dir(&task_id.0));
+        self.provider.fail_task(unit, code, message);
+        self.workspace.remove_unit_dir(&unit);
     }
 
     fn retry_provider(
@@ -355,7 +424,7 @@ impl Coordinator {
         job: &TaskJob,
         providers: Vec<PeerId>,
     ) -> Option<Result<TaskResult, TaskError>> {
-        let task = hex_hash(&job.task_id);
+        let task = hex_hash(&job.unit.0);
         let transfer = RemoteTransfer::new(
             self.control.clone(),
             self.cache.clone(),
@@ -369,20 +438,20 @@ impl Coordinator {
                 "远端编译",
                 format!(
                     "尝试 provider={provider}, action={}",
-                    &hex_hash(&job.task_id)[..8]
+                    &hex_hash(&job.unit.0)[..8]
                 ),
             )
             .emit();
-            let task_id = TaskId(job.task_id);
+            let unit = job.unit;
             let lease = match control::send(
                 &self.control,
                 &self.config.service_name,
                 &provider,
                 AppRequest::Reserve {
                     consumer: consumer.clone(),
-                    task_id,
+                    unit,
                     slots: 1,
-                    input_manifest: job.bundle_hash,
+                    plan_hash: job.plan_hash,
                     toolchain_id: job.requirements.toolchain.id.clone(),
                     target: job.requirements.toolchain.target.clone(),
                 },
@@ -423,14 +492,14 @@ impl Coordinator {
             };
 
             if let Err(error) = transfer
-                .upload_plan(&provider, task_id, job.bundle_hash, &job.bundle_bytes)
+                .upload_plan(&provider, unit, job.plan_hash, &job.plan_bytes)
                 .await
             {
                 let _ = control::send(
                     &self.control,
                     &self.config.service_name,
                     &provider,
-                    AppRequest::Cancel { task_id },
+                    AppRequest::Cancel { unit },
                 )
                 .await;
                 self.retry_provider(&provider, &task, &format!("upload_error message={error}"));
@@ -441,7 +510,7 @@ impl Coordinator {
                 &self.config.service_name,
                 &provider,
                 AppRequest::TaskReady {
-                    task_id,
+                    unit,
                     lease_id: lease,
                 },
             )
@@ -466,12 +535,9 @@ impl Coordinator {
                 }
             }
 
-            match transfer
-                .wait_for_task(&provider, task_id, lease, job.task_id)
-                .await
-            {
-                RemoteOutcome::Success(outputs) => {
-                    self.consumer.record_remote_cache(job.task_id, &provider);
+            match transfer.wait_for_task(&provider, unit, lease).await {
+                RemoteOutcome::Success(artifacts) => {
+                    self.consumer.record_unit_source(job.unit, &provider);
                     LogStruct::new(
                         LogLevel::Debug,
                         "远端编译完成",
@@ -479,13 +545,13 @@ impl Coordinator {
                     )
                     .emit();
                     return Some(Ok(TaskResult {
-                        action_digest: job.task_id,
+                        unit: job.unit,
                         exit_code: 0,
                         cache_hit: false,
                         stdout: Vec::new(),
                         stderr: Vec::new(),
                         duration_ms: 0,
-                        outputs,
+                        artifacts,
                     }));
                 }
                 RemoteOutcome::CompileError(stdout, stderr) => {
@@ -494,20 +560,20 @@ impl Coordinator {
                         "远端编译失败",
                         format!(
                             "source=remote provider={provider} action={} stdout_bytes={} stderr_bytes={}",
-                            hex_hash(&job.task_id),
+                            hex_hash(&job.unit.0),
                             stdout.len(),
                             stderr.len()
                         ),
                     )
                     .emit();
                     return Some(Ok(TaskResult {
-                        action_digest: job.task_id,
+                        unit: job.unit,
                         exit_code: 1,
                         cache_hit: false,
                         stdout,
                         stderr,
                         duration_ms: 0,
-                        outputs: Vec::new(),
+                        artifacts: Vec::new(),
                     }));
                 }
                 RemoteOutcome::Retry => {
@@ -515,7 +581,7 @@ impl Coordinator {
                         &self.control,
                         &self.config.service_name,
                         &provider,
-                        AppRequest::Cancel { task_id },
+                        AppRequest::Cancel { unit },
                     )
                     .await;
                     self.retry_provider(&provider, &task, "remote_retry");
@@ -529,7 +595,7 @@ impl Coordinator {
 }
 
 pub(super) enum RemoteOutcome {
-    Success(Vec<OutputRef>),
+    Success(Vec<ArtifactRef>),
     CompileError(Vec<u8>, Vec<u8>),
     Retry,
 }
@@ -539,12 +605,12 @@ const TASK_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
 struct RemoteTransfer {
     control: ControlHandle,
-    cache: Arc<ResultCache>,
+    cache: Arc<UnitCache>,
     service_name: String,
 }
 
 impl RemoteTransfer {
-    fn new(control: ControlHandle, cache: Arc<ResultCache>, service_name: String) -> Self {
+    fn new(control: ControlHandle, cache: Arc<UnitCache>, service_name: String) -> Self {
         Self {
             control,
             cache,
@@ -558,53 +624,52 @@ impl RemoteTransfer {
             .map_err(|e| e.message)
     }
 
-    async fn fetch_cached(
+    async fn fetch_unit(
         &self,
         provider: &PeerId,
-        digest: Hash32,
-    ) -> Result<Vec<OutputRef>, String> {
-        let task_id = TaskId(digest);
+        unit: UnitHash,
+    ) -> Result<Vec<ArtifactRef>, String> {
         let response = timeout(
             CACHE_FETCH_TIMEOUT,
-            self.send(provider, AppRequest::FetchCached { task_id }),
+            self.send(provider, AppRequest::FetchUnit { unit }),
         )
         .await
-        .map_err(|_| "cache fetch timeout".to_string())??;
+        .map_err(|_| "unit fetch timeout".to_string())??;
 
         match response {
             AppResponse::Cached {
-                task_id: cached_task,
-                outputs,
+                unit: cached_unit,
+                artifacts,
                 lease_id,
-            } if cached_task == task_id => {
-                let result = self.import_outputs(provider, digest, outputs).await;
+            } if cached_unit == unit => {
+                let result = self.import_artifacts(provider, unit, artifacts).await;
                 let _ = self
                     .send(provider, AppRequest::ResultAck { lease_id })
                     .await;
                 result
             }
-            other => Err(format!("cache fetch miss: {other:?}")),
+            other => Err(format!("unit fetch miss: {other:?}")),
         }
     }
 
     async fn upload_plan(
         &self,
         provider: &PeerId,
-        task_id: TaskId,
-        hash: Hash32,
-        bundle: &[u8],
+        unit: UnitHash,
+        plan_hash: Hash32,
+        plan: &[u8],
     ) -> Result<(), String> {
         let mut offset = 0;
-        while offset < bundle.len() {
-            let end = (offset + CHUNK_SIZE).min(bundle.len());
+        while offset < plan.len() {
+            let end = (offset + CHUNK_SIZE).min(plan.len());
             let response = self
                 .send(
                     provider,
-                    AppRequest::BlobPut {
-                        task_id,
-                        hash,
+                    AppRequest::PlanPut {
+                        unit,
+                        plan_hash,
                         offset: offset as u64,
-                        data: bundle[offset..end].to_vec(),
+                        data: plan[offset..end].to_vec(),
                     },
                 )
                 .await?;
@@ -619,25 +684,24 @@ impl RemoteTransfer {
     async fn wait_for_task(
         &self,
         provider: &PeerId,
-        task_id: TaskId,
+        unit: UnitHash,
         lease: LeaseId,
-        digest: Hash32,
     ) -> RemoteOutcome {
         let poll = async {
             loop {
-                let response = self.send(provider, AppRequest::Status { task_id }).await;
+                let response = self.send(provider, AppRequest::Status { unit }).await;
                 match response {
                     Ok(AppResponse::TaskStatus { state }) => match state {
-                        TaskState::Done { outputs, .. } => {
-                            let outputs =
-                                match self.import_outputs(provider, digest, outputs).await {
-                                    Ok(outputs) => outputs,
+                        TaskState::Done { artifacts, .. } => {
+                            let artifacts =
+                                match self.import_artifacts(provider, unit, artifacts).await {
+                                    Ok(artifacts) => artifacts,
                                     Err(_) => return RemoteOutcome::Retry,
                                 };
                             let _ = self
                                 .send(provider, AppRequest::ResultAck { lease_id: lease })
                                 .await;
-                            return RemoteOutcome::Success(outputs);
+                            return RemoteOutcome::Success(artifacts);
                         }
                         TaskState::Failed {
                             code,
@@ -672,218 +736,200 @@ impl RemoteTransfer {
         }
     }
 
-    async fn import_outputs(
+    async fn import_artifacts(
         &self,
         provider: &PeerId,
-        digest: Hash32,
-        outputs: Vec<OutputRef>,
-    ) -> Result<Vec<OutputRef>, String> {
-        for output in &outputs {
+        unit: UnitHash,
+        artifacts: Vec<ArtifactRef>,
+    ) -> Result<Vec<ArtifactRef>, String> {
+        for artifact in &artifacts {
             let bytes = self
-                .download_blob(provider, &output.hash, output.size)
+                .download_artifact(provider, unit, &artifact.path, artifact.size)
                 .await?;
-            if bytes.len() as u64 != output.size {
-                return Err("result size mismatch".into());
+            if bytes.len() as u64 != artifact.size {
+                return Err("artifact size mismatch".into());
             }
-            let blob = self
+            let stored = self
                 .cache
-                .cas()
-                .put_bytes(&bytes)
+                .store()
+                .put_bytes(&unit, &artifact.path, &bytes)
                 .map_err(|e| e.to_string())?;
-            if blob.hash != output.hash {
-                return Err("result hash mismatch".into());
+            if stored.checksum != artifact.checksum {
+                return Err("artifact checksum mismatch".into());
             }
         }
         self.cache
-            .store(digest, outputs.clone())
+            .store_unit(unit, artifacts.clone())
             .map_err(|e| e.to_string())?;
-        Ok(outputs)
+        Ok(artifacts)
     }
 
-    async fn download_blob(
+    async fn download_artifact(
         &self,
         provider: &PeerId,
-        hash: &Hash32,
+        unit: UnitHash,
+        path: &str,
         size: u64,
     ) -> Result<Vec<u8>, String> {
         let mut data = Vec::with_capacity(size.min(usize::MAX as u64) as usize);
         let mut offset = 0u64;
         while offset < size {
-            let len = ((size - offset) as usize).min(CHUNK_SIZE);
-            let response = self
-                .send(
+            let len = ((size - offset).min(ARTIFACT_CHUNK)) as u32;
+            let response = timeout(
+                ARTIFACT_TIMEOUT,
+                self.send(
                     provider,
-                    AppRequest::BlobGet {
-                        hash: *hash,
+                    AppRequest::ArtifactGet {
+                        unit,
+                        path: path.to_string(),
                         offset,
-                        len: len as u32,
+                        len,
                     },
-                )
-                .await?;
+                ),
+            )
+            .await
+            .map_err(|_| "artifact fetch timeout".to_string())??;
             match response {
-                AppResponse::Chunk { data: chunk, .. } if !chunk.is_empty() => {
+                AppResponse::Chunk {
+                    data: chunk,
+                    offset: chunk_offset,
+                    ..
+                } if chunk_offset == offset && !chunk.is_empty() => {
                     data.extend_from_slice(&chunk);
                     offset += chunk.len() as u64;
                 }
-                _ => return Err("provider returned no blob data".into()),
+                _ => return Err("provider returned no artifact data".into()),
             }
-        }
-        if hash_bytes(&data) != *hash {
-            return Err("result hash mismatch".into());
         }
         Ok(data)
     }
 }
 
-/// Fetch one dependency artifact chunk by chunk, verify it, and retain it.
-async fn pull_one(
-    cache: Arc<ResultCache>,
-    control: ControlHandle,
-    service: String,
-    consumer: PeerId,
-    blob: PlanFile,
-    deadline: Instant,
-) -> Result<u64, TaskError> {
-    let mut data = Vec::with_capacity(blob.size as usize);
-    let mut offset = 0u64;
-    while offset < blob.size {
-        if Instant::now() >= deadline {
-            return Err(TaskError::new(
-                "pull_error",
-                format!("pull deadline reached for {}", blob.path),
-            ));
-        }
-        let len = PULL_CHUNK.min(blob.size - offset) as u32;
-        let reply = timeout(
-            PULL_TIMEOUT,
-            control::send(
-                &control,
-                &service,
-                &consumer,
-                AppRequest::BlobGet {
-                    hash: blob.hash,
-                    offset,
-                    len,
-                },
-            ),
-        )
-        .await
-        .map_err(|_| {
-            TaskError::new(
-                "pull_error",
-                format!("pull timed out for {}", blob.path),
-            )
-        })?
-        .map_err(|error| TaskError::new("pull_error", error.message))?;
-        match reply {
-            AppResponse::Chunk { data: chunk, .. } => {
-                if chunk.is_empty() {
-                    return Err(TaskError::new(
-                        "pull_error",
-                        format!("empty chunk for {}", blob.path),
-                    ));
-                }
-                offset += chunk.len() as u64;
-                data.extend_from_slice(&chunk);
-            }
-            other => {
-                return Err(TaskError::new(
-                    "pull_error",
-                    format!("unexpected reply for {}: {other:?}", blob.path),
-                ));
-            }
-        }
-    }
-
-    let stored = cache
-        .cas()
-        .put_bytes(&data)
-        .map_err(|error| TaskError::new("pull_error", error.to_string()))?;
-    if stored.hash != blob.hash {
-        return Err(TaskError::new(
-            "pull_error",
-            format!("blob hash mismatch for {}", blob.path),
-        ));
-    }
-    Ok(data.len() as u64)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::compile::manifest::ActionManifest;
+    use crate::compile::plan::{PLAN_SCHEMA, UnitRef};
+    use crate::compile::hash::hash_bytes;
+    use crate::compile::manifest::{ActionManifest, MANIFEST_SCHEMA};
     use crate::compile_protocol::Envelope;
     use crate::control::{ControlPlane, new_control_handle, set};
     use crate::protocol::{SidecarError, WhoamiInfo};
     use crate::test_support::TempDir;
     use async_trait::async_trait;
-    use std::collections::HashMap;
+    use std::collections::{BTreeMap, HashMap, HashSet};
     use std::sync::Mutex;
-    use std::sync::atomic::{AtomicUsize, Ordering};
 
-    struct ChunkControl {
-        blobs: HashMap<Hash32, Vec<u8>>,
-        requests: Mutex<Vec<AppRequest>>,
-        in_flight: AtomicUsize,
-        max_in_flight: AtomicUsize,
+    struct UnitControl {
+        units: HashMap<UnitHash, Vec<ArtifactRef>>,
+        artifacts: Mutex<HashMap<(UnitHash, String), Vec<u8>>>,
+        fail_peers: HashSet<String>,
+        requests: Mutex<Vec<(String, AppRequest)>>,
     }
 
-    impl ChunkControl {
-        fn new(blobs: Vec<Vec<u8>>) -> Arc<Self> {
-            let mut map = HashMap::new();
-            for blob in blobs {
-                map.insert(hash_bytes(&blob), blob);
+    impl UnitControl {
+        fn new(units: Vec<(UnitHash, Vec<(&str, Vec<u8>)>)>) -> Arc<Self> {
+            Self::with_failures(units, Vec::new())
+        }
+
+        fn with_failures(
+            units: Vec<(UnitHash, Vec<(&str, Vec<u8>)>)>,
+            fail_peers: Vec<&str>,
+        ) -> Arc<Self> {
+            let mut table = HashMap::new();
+            let mut artifacts = HashMap::new();
+            for (unit, files) in units {
+                let mut refs = Vec::new();
+                for (path, data) in files {
+                    refs.push(ArtifactRef {
+                        path: path.to_string(),
+                        size: data.len() as u64,
+                        mode: 0o644,
+                        checksum: hash_bytes(&data),
+                    });
+                    artifacts.insert((unit, path.to_string()), data);
+                }
+                table.insert(unit, refs);
             }
             Arc::new(Self {
-                blobs: map,
+                units: table,
+                artifacts: Mutex::new(artifacts),
+                fail_peers: fail_peers.into_iter().map(str::to_string).collect(),
                 requests: Mutex::new(Vec::new()),
-                in_flight: AtomicUsize::new(0),
-                max_in_flight: AtomicUsize::new(0),
             })
+        }
+
+        fn corrupt(&self, unit: UnitHash, path: &str, data: Vec<u8>) {
+            self.artifacts
+                .lock()
+                .unwrap()
+                .insert((unit, path.to_string()), data);
         }
 
         fn request_count(&self) -> usize {
             self.requests.lock().unwrap().len()
         }
 
-        fn max_in_flight(&self) -> usize {
-            self.max_in_flight.load(Ordering::SeqCst)
+        fn peers(&self) -> Vec<String> {
+            self.requests
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(peer, _)| peer.clone())
+                .collect()
         }
     }
 
     #[async_trait]
-    impl ControlPlane for ChunkControl {
+    impl ControlPlane for UnitControl {
         async fn service_request_to(
             &self,
             _service: &str,
-            _peer: &str,
+            peer: &str,
             payload: Vec<u8>,
         ) -> Result<Vec<u8>, SidecarError> {
             let envelope: Envelope<AppRequest> = ciborium::de::from_reader(payload.as_slice())
                 .map_err(|error| SidecarError::new("decode_error", error.to_string()))?;
             let request = envelope.body;
-            self.requests.lock().unwrap().push(request.clone());
+            self.requests
+                .lock()
+                .unwrap()
+                .push((peer.to_string(), request.clone()));
 
-            let now = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
-            self.max_in_flight.fetch_max(now, Ordering::SeqCst);
-            tokio::time::sleep(Duration::from_millis(20)).await;
-            self.in_flight.fetch_sub(1, Ordering::SeqCst);
-
-            let reply = match request {
-                AppRequest::BlobGet {
-                    hash, offset, len, ..
-                } => {
-                    let empty = Vec::new();
-                    let data = self.blobs.get(&hash).unwrap_or(&empty);
-                    let start = (offset as usize).min(data.len());
-                    let end = (start + len as usize).min(data.len());
-                    AppResponse::Chunk {
-                        hash,
+            let reply = if self.fail_peers.contains(peer) {
+                AppResponse::error(crate::compile_protocol::ErrorCode::NotFound, "miss")
+            } else {
+                match request {
+                    AppRequest::FetchUnit { unit } => match self.units.get(&unit) {
+                        Some(artifacts) => AppResponse::Cached {
+                            unit,
+                            artifacts: artifacts.clone(),
+                            lease_id: LeaseId::new(),
+                        },
+                        None => AppResponse::error(
+                            crate::compile_protocol::ErrorCode::NotFound,
+                            "cache miss",
+                        ),
+                    },
+                    AppRequest::ArtifactGet {
+                        unit,
+                        path,
                         offset,
-                        data: data[start..end].to_vec(),
+                        len,
+                    } => {
+                        let artifacts = self.artifacts.lock().unwrap();
+                        let empty = Vec::new();
+                        let data = artifacts.get(&(unit, path.clone())).unwrap_or(&empty);
+                        let start = (offset as usize).min(data.len());
+                        let end = (start + len as usize).min(data.len());
+                        AppResponse::Chunk {
+                            unit,
+                            path,
+                            offset,
+                            data: data[start..end].to_vec(),
+                        }
                     }
+                    _ => AppResponse::Ack,
                 }
-                _ => AppResponse::Ack,
             };
             let mut bytes = Vec::new();
             ciborium::ser::into_writer(&Envelope::new(reply), &mut bytes)
@@ -902,7 +948,7 @@ mod tests {
 
     fn fixture_manifest() -> ActionManifest {
         ActionManifest {
-            schema: crate::compile::manifest::MANIFEST_SCHEMA,
+            schema: MANIFEST_SCHEMA,
             toolchain_id: "test".into(),
             target: String::new(),
             profile: String::new(),
@@ -911,58 +957,82 @@ mod tests {
             crate_type: "lib".into(),
             edition: Some("2021".into()),
             args: Vec::new(),
-            env: std::collections::BTreeMap::new(),
+            env: BTreeMap::new(),
             inputs: Vec::new(),
             outputs: Vec::new(),
             incremental: false,
         }
     }
 
-    fn plan_with(blobs: &[Vec<u8>]) -> TaskPlan {
+    fn requester() -> PeerId {
+        PeerId::new("requester")
+    }
+
+    fn unit(value: u8) -> UnitHash {
+        UnitHash(Hash32([value; 32]))
+    }
+
+    fn plan_with(units: &[UnitHash]) -> TaskPlan {
         TaskPlan {
-            schema: crate::compile::bundle::BUNDLE_SCHEMA,
+            schema: PLAN_SCHEMA,
             manifest: fixture_manifest(),
             inline: Vec::new(),
-            deps: blobs
+            deps: units
                 .iter()
-                .enumerate()
-                .map(|(index, blob)| PlanFile {
-                    path: format!("deps/dependency/libblob{index}.rlib"),
+                .map(|unit| UnitRef {
+                    unit: *unit,
+                    name: "libdep.rlib".into(),
+                    path: "deps/dependency/libdep.rlib".into(),
                     mode: 0o644,
-                    hash: hash_bytes(blob),
-                    size: blob.len() as u64,
                 })
                 .collect(),
         }
     }
 
-    fn coordinator(root: &TempDir, control: Arc<ChunkControl>) -> (Coordinator, Arc<ResultCache>) {
-        let cache = Arc::new(ResultCache::open(root.join("cache"), 64 * 1024 * 1024).unwrap());
+    fn coordinator(
+        root: &TempDir,
+        control: Arc<UnitControl>,
+    ) -> (Coordinator, Arc<UnitCache>, Arc<Consumer>) {
+        let cache = Arc::new(UnitCache::open(root.join("cache"), 64 * 1024 * 1024).unwrap());
+        let consumer = Arc::new(Consumer::new());
         let handle = new_control_handle();
-        let plane: Arc<dyn ControlPlane> = control.clone();
+        let plane: Arc<dyn ControlPlane> = control;
         set(&handle, Some(plane));
         let coordinator = Coordinator::new(
             Arc::new(Provider::new(PeerId::new("local"), 1)),
-            Arc::new(Consumer::new()),
+            consumer.clone(),
             cache.clone(),
             Arc::new(Workspace::new(root.join("ws"))),
             handle,
             ServiceConfig::default(),
         );
-        (coordinator, cache)
+        (coordinator, cache, consumer)
+    }
+
+    fn seed_local(cache: &UnitCache, unit: UnitHash, data: &[u8]) {
+        let stored = cache.store().put_bytes(&unit, "libdep.rlib", data).unwrap();
+        cache
+            .store_unit(
+                unit,
+                vec![ArtifactRef {
+                    path: "libdep.rlib".into(),
+                    size: stored.size,
+                    mode: 0o644,
+                    checksum: stored.checksum,
+                }],
+            )
+            .unwrap();
     }
 
     #[tokio::test]
-    async fn pull_skips_blobs_present_locally() {
-        let root = TempDir::new("pull-skip");
-        let content = b"already cached".to_vec();
-        let control = ChunkControl::new(vec![content.clone()]);
-        let (coordinator, cache) = coordinator(&root, control.clone());
-        cache.cas().put_bytes(&content).unwrap();
+    async fn import_skips_units_present_locally() {
+        let root = TempDir::new("import-skip");
+        let control = UnitControl::new(vec![(unit(1), vec![("libdep.rlib", b"x".to_vec())])]);
+        let (coordinator, cache, _consumer) = coordinator(&root, control.clone());
+        seed_local(&cache, unit(1), b"already here");
 
-        let plan = plan_with(std::slice::from_ref(&content));
         coordinator
-            .pull_missing(&plan, &PeerId::new("peer"))
+            .import_missing_units(&plan_with(&[unit(1)]), &requester())
             .await
             .unwrap();
 
@@ -970,65 +1040,136 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pulled_blob_is_retained_for_later_units() {
-        let root = TempDir::new("pull-retain");
-        let content = b"shared artifact".to_vec();
-        let control = ChunkControl::new(vec![content.clone()]);
-        let (coordinator, _cache) = coordinator(&root, control.clone());
-        let plan = plan_with(std::slice::from_ref(&content));
+    async fn imported_unit_is_retained() {
+        let root = TempDir::new("import-retain");
+        let control = UnitControl::new(vec![(unit(2), vec![("libdep.rlib", b"shared".to_vec())])]);
+        let (coordinator, cache, _consumer) = coordinator(&root, control.clone());
 
         coordinator
-            .pull_missing(&plan, &PeerId::new("peer"))
+            .import_missing_units(&plan_with(&[unit(2)]), &requester())
             .await
             .unwrap();
         let fetched = control.request_count();
-        assert!(fetched > 0, "first unit must fetch the artifact");
+        assert!(fetched > 0, "first unit must import the dependency");
+        assert!(cache.lookup(&unit(2)).is_some());
 
         coordinator
-            .pull_missing(&plan, &PeerId::new("peer"))
+            .import_missing_units(&plan_with(&[unit(2)]), &requester())
             .await
             .unwrap();
         assert_eq!(
             control.request_count(),
             fetched,
-            "a later unit must hit the retained artifact locally"
+            "a later unit must hit the retained dependency locally"
         );
     }
 
     #[tokio::test]
-    async fn pull_rejects_hash_mismatch() {
-        let root = TempDir::new("pull-mismatch");
-        let expected = b"expected bytes".to_vec();
-        // Same length, different content: the transfer completes and the hash check fails.
-        let served = b"different data".to_vec();
-        assert_eq!(expected.len(), served.len());
-        let control = ChunkControl::new(vec![served]);
-        let (coordinator, _cache) = coordinator(&root, control);
+    async fn import_rejects_checksum_mismatch() {
+        let root = TempDir::new("import-checksum");
+        let control = UnitControl::new(vec![(unit(3), vec![("libdep.rlib", b"real bytes".to_vec())])]);
+        control.corrupt(unit(3), "libdep.rlib", b"fake bytes".to_vec());
+        let (coordinator, _cache, _consumer) = coordinator(&root, control);
 
-        let plan = plan_with(std::slice::from_ref(&expected));
         let error = coordinator
-            .pull_missing(&plan, &PeerId::new("peer"))
+            .import_missing_units(&plan_with(&[unit(3)]), &requester())
             .await
             .unwrap_err();
-        assert_eq!(error.code, "pull_error");
+        assert_eq!(error.code, "unit_missing", "error: {error}");
     }
 
     #[tokio::test]
-    async fn pull_window_bounds_concurrency() {
-        let root = TempDir::new("pull-window");
-        let blobs: Vec<Vec<u8>> = (0..6).map(|index| format!("blob-{index}").into_bytes()).collect();
-        let control = ChunkControl::new(blobs.clone());
-        let (coordinator, _cache) = coordinator(&root, control.clone());
+    async fn import_uses_recorded_source_first() {
+        let root = TempDir::new("import-source");
+        let control = UnitControl::new(vec![(unit(4), vec![("libdep.rlib", b"from table".to_vec())])]);
+        let (coordinator, _cache, consumer) = coordinator(&root, control.clone());
+        consumer.record_unit_source(unit(4), &PeerId::new("table"));
 
-        let plan = plan_with(&blobs);
         coordinator
-            .pull_missing(&plan, &PeerId::new("peer"))
+            .import_missing_units(&plan_with(&[unit(4)]), &requester())
             .await
             .unwrap();
 
-        assert_eq!(control.request_count(), blobs.len());
-        let peak = control.max_in_flight();
-        assert!(peak > 1, "fetches must overlap, peak={peak}");
-        assert!(peak <= PULL_WINDOW, "window exceeded: peak={peak}");
+        assert_eq!(control.peers().first().map(String::as_str), Some("table"));
+    }
+
+    #[tokio::test]
+    async fn failed_source_is_forgotten() {
+        let root = TempDir::new("import-forget");
+        let control = UnitControl::with_failures(
+            vec![(unit(5), vec![("libdep.rlib", b"data".to_vec())])],
+            vec!["table"],
+        );
+        let (coordinator, _cache, consumer) = coordinator(&root, control.clone());
+        consumer.record_unit_source(unit(5), &PeerId::new("table"));
+
+        assert!(coordinator.import_unit(unit(5)).await.is_none());
+        assert!(consumer.unit_sources_of(&unit(5)).is_empty());
+    }
+
+    fn job_with_deps(deps: &[UnitHash]) -> TaskJob {
+        let plan = plan_with(deps);
+        let plan_bytes = crate::compile::plan::encode_plan(&plan).unwrap();
+        TaskJob {
+            unit: unit(9),
+            plan_hash: hash_bytes(&plan_bytes),
+            plan_size: plan_bytes.len() as u64,
+            plan_bytes,
+            work_dir: std::path::PathBuf::new(),
+            requirements: crate::compile::TaskRequirements {
+                unit: unit(9),
+                plan_hash: hash_bytes(b"plan"),
+                toolchain: crate::compile::ToolchainRequirement {
+                    id: String::new(),
+                    target: String::new(),
+                },
+                slots: 1,
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn local_deps_are_imported_from_sources() {
+        let root = TempDir::new("local-import");
+        let control = UnitControl::new(vec![(
+            unit(7),
+            vec![("libdep.rlib", b"dependency".to_vec())],
+        )]);
+        let (coordinator, cache, consumer) = coordinator(&root, control.clone());
+        consumer.record_unit_source(unit(7), &PeerId::new("table"));
+
+        coordinator
+            .import_local_deps(&job_with_deps(&[unit(7)]))
+            .await
+            .unwrap();
+
+        assert!(cache.has_unit(&unit(7)));
+    }
+
+    #[tokio::test]
+    async fn local_deps_fail_with_unit_missing() {
+        let root = TempDir::new("local-import-missing");
+        let control = UnitControl::new(Vec::new());
+        let (coordinator, _cache, _consumer) = coordinator(&root, control);
+
+        let error = coordinator
+            .import_local_deps(&job_with_deps(&[unit(8)]))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "unit_missing");
+    }
+
+    #[tokio::test]
+    async fn missing_unit_reports_error() {
+        let root = TempDir::new("import-missing");
+        let control = UnitControl::new(Vec::new());
+        let (coordinator, _cache, _consumer) = coordinator(&root, control);
+
+        let error = coordinator
+            .import_missing_units(&plan_with(&[unit(6)]), &requester())
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "unit_missing");
+        assert!(error.message.contains(&hex_hash(&unit(6).0)[..8]));
     }
 }

@@ -1,16 +1,16 @@
-//! Local wrapper ↔ sidecar task protocol.
+//! Local wrapper ↔ daemon unit protocol.
 //!
-//! The task protocol carries the same manifest/bundle/output units used by
-//! remote providers, but over a local Unix socket.
+//! Every message is addressed by the unit hash (`sha256(CBOR(ActionManifest))`);
+//! artifacts are selected by their path inside the unit.
 
 use std::io::{self, Read, Write};
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-use crate::compile_protocol::{Hash32, OutputRef};
+use crate::compile_protocol::{ArtifactRef, Hash32, UnitHash};
 
-pub const LOCAL_TASK_PROTOCOL_VERSION: u16 = 2;
+pub const LOCAL_TASK_PROTOCOL_VERSION: u16 = 4;
 pub const TASK_CHUNK_SIZE: usize = 1024 * 1024;
 pub const MAX_FRAME: usize = 16 << 20;
 
@@ -32,33 +32,47 @@ impl LocalTaskRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "snake_case")]
 pub enum LocalTaskRequestBody {
-    Probe {
-        task_id: Hash32,
+    /// Does this node already hold the unit?
+    UnitLookup {
+        unit: UnitHash,
     },
+    /// Begin a unit plan upload.
     Start {
-        task_id: Hash32,
-        bundle_hash: Hash32,
-        bundle_len: u64,
+        unit: UnitHash,
+        plan_hash: Hash32,
+        plan_len: u64,
         toolchain_id: String,
         target: String,
     },
     Chunk {
-        task_id: Hash32,
+        unit: UnitHash,
         offset: u64,
         #[serde(with = "serde_bytes")]
         data: Vec<u8>,
     },
+    /// Run the uploaded plan.
     Ready {
-        task_id: Hash32,
+        unit: UnitHash,
     },
-    Output {
-        task_id: Hash32,
-        hash: Hash32,
+    /// Read one artifact of a unit the daemon produced.
+    Artifact {
+        unit: UnitHash,
+        path: String,
         offset: u64,
         len: u32,
     },
     Ack {
-        task_id: Hash32,
+        unit: UnitHash,
+    },
+    /// Put one locally produced artifact into this node's unit store.
+    UnitUpload {
+        unit: UnitHash,
+        path: String,
+        offset: u64,
+        done: bool,
+        mode: u32,
+        #[serde(with = "serde_bytes")]
+        data: Vec<u8>,
     },
 }
 
@@ -88,12 +102,12 @@ impl LocalTaskResponse {
 #[serde(tag = "t", rename_all = "snake_case")]
 pub enum LocalTaskResponseBody {
     Hit {
-        outputs: Vec<OutputRef>,
+        artifacts: Vec<ArtifactRef>,
     },
     Miss,
     Ack,
     Done {
-        outputs: Vec<OutputRef>,
+        artifacts: Vec<ArtifactRef>,
     },
     Failed {
         exit_code: i32,
@@ -103,7 +117,8 @@ pub enum LocalTaskResponseBody {
         stderr: Vec<u8>,
     },
     Chunk {
-        hash: Hash32,
+        unit: UnitHash,
+        path: String,
         offset: u64,
         #[serde(with = "serde_bytes")]
         data: Vec<u8>,
@@ -152,11 +167,27 @@ mod tests {
     use std::io::Cursor;
 
     #[test]
+    fn unit_upload_round_trip() {
+        let request = LocalTaskRequest::new(LocalTaskRequestBody::UnitUpload {
+            unit: UnitHash(Hash32([3; 32])),
+            path: "libdemo.rlib".into(),
+            offset: 7,
+            done: true,
+            mode: 0o644,
+            data: b"artifact".to_vec(),
+        });
+        let mut bytes = Vec::new();
+        ciborium::ser::into_writer(&request, &mut bytes).unwrap();
+        let decoded: LocalTaskRequest = ciborium::de::from_reader(bytes.as_slice()).unwrap();
+        assert_eq!(decoded, request);
+    }
+
+    #[test]
     fn request_and_response_roundtrip() {
         let request = LocalTaskRequest::new(LocalTaskRequestBody::Start {
-            task_id: Hash32([1; 32]),
-            bundle_hash: Hash32([2; 32]),
-            bundle_len: 3,
+            unit: UnitHash(Hash32([1; 32])),
+            plan_hash: Hash32([2; 32]),
+            plan_len: 3,
             toolchain_id: "1.99.0".into(),
             target: "x86_64-unknown-linux-gnu".into(),
         });

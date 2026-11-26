@@ -17,12 +17,12 @@ mod local_remote {
     use std::path::{Path, PathBuf};
 
     use crate::compile::TaskSource;
-    use crate::compile::bundle::{TaskJob, build_plan, encode_plan};
-    use crate::compile::cache::ResultCache;
+    use crate::compile::plan::{TaskJob, build_plan, encode_plan};
+    use crate::compile::unit_cache::UnitCache;
     use crate::compile::executor;
     use crate::compile::hash::{hash_bytes, hash_file};
     use crate::compile::manifest::collect_manifest;
-    use crate::compile_protocol::{LeaseId, OutputRef, TaskId};
+    use crate::compile_protocol::{LeaseId, ArtifactRef, UnitHash};
     use crate::config::ServiceConfig;
     use crate::pool::{Consumer, Provider};
     use crate::remote::Coordinator;
@@ -67,18 +67,18 @@ mod local_remote {
             ("CARGO_INCREMENTAL".into(), "0".into()),
         ]);
         let manifest = collect_manifest(&project, Path::new("rustc"), &args, &env).unwrap();
-        let task_id = manifest.digest().unwrap();
+        let unit = UnitHash(manifest.digest().unwrap());
         let plan = build_plan(&project, &args, &env, &manifest).unwrap();
-        let bundle = encode_plan(&plan).unwrap();
-        let bundle_path = root.join("bundle");
-        fs::write(&bundle_path, &bundle).unwrap();
-        let bundle_hash = hash_bytes(&bundle);
-        let (_, bundle_len) = hash_file(&bundle_path).unwrap();
-        let job = TaskJob::from_bundle_file(
-            &bundle_path,
-            task_id,
-            bundle_hash,
-            bundle_len,
+        let plan_bytes = encode_plan(&plan).unwrap();
+        let plan_path = root.join("plan");
+        fs::write(&plan_path, &plan_bytes).unwrap();
+        let plan_hash = hash_bytes(&plan_bytes);
+        let (_, plan_len) = hash_file(&plan_path).unwrap();
+        let job = TaskJob::from_plan_file(
+            &plan_path,
+            unit,
+            plan_hash,
+            plan_len,
             root.join("work"),
             manifest.toolchain_id.clone(),
             manifest.target.clone(),
@@ -90,15 +90,40 @@ mod local_remote {
     #[test]
     fn local_compile_stores_result() {
         let (_root, cache_dir, job) = project("local");
-        let cache = ResultCache::open(&cache_dir, 32 * 1024 * 1024).unwrap();
+        let cache = UnitCache::open(&cache_dir, 32 * 1024 * 1024).unwrap();
         let workspace = Workspace::new(&cache_dir);
 
         let first =
             executor::execute_job(&job, "rustc", &cache, &workspace, TaskSource::Local).unwrap();
         assert_eq!(first.exit_code, 0);
         assert!(!first.cache_hit);
-        assert!(job.prepare(cache.cas()).unwrap().prepared.out_dir.join("libdemo.rlib").is_file());
-        assert!(cache.lookup(&job.task_id).is_some());
+        assert!(job.prepare(&cache).unwrap().prepared.out_dir.join("libdemo.rlib").is_file());
+        assert!(cache.lookup(&job.unit).is_some());
+    }
+
+    /// Register an externally built artifact as the output of its own unit.
+    fn mark_unit(cache: &UnitCache, path: &Path) -> UnitHash {
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap();
+        let unit = UnitHash(hash_bytes(name.as_bytes()));
+        let bytes = fs::read(path).unwrap();
+        let stored = cache.store().put_bytes(&unit, &name, &bytes).unwrap();
+        cache
+            .store_unit(
+                unit,
+                vec![ArtifactRef {
+                    path: name,
+                    size: stored.size,
+                    mode: 0o644,
+                    checksum: stored.checksum,
+                }],
+            )
+            .unwrap();
+        let marker = format!("{}.nexus", path.display());
+        fs::write(marker, crate::compile::hash::hex_hash(&unit.0)).unwrap();
+        unit
     }
 
     fn rustc(args: &[String]) {
@@ -165,6 +190,13 @@ mod local_remote {
         );
 
         fs::write(project.join("src/lib.rs"), "pub fn demo() -> u32 { dep::dep() }\n").unwrap();
+        let cache = UnitCache::open(&root.join("cache"), 32 * 1024 * 1024).unwrap();
+        for entry in fs::read_dir(&deps).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_file() {
+                mark_unit(&cache, &path);
+            }
+        }
         let args: Vec<String> = vec![
             "--crate-name".into(),
             "demo".into(),
@@ -189,7 +221,7 @@ mod local_remote {
             ("CARGO_INCREMENTAL".into(), "0".into()),
         ]);
         let manifest = collect_manifest(&project, Path::new("rustc"), &args, &env).unwrap();
-        let task_id = manifest.digest().unwrap();
+        let unit = UnitHash(manifest.digest().unwrap());
         let plan = build_plan(&project, &args, &env, &manifest).unwrap();
         assert!(
             !plan.deps.iter().any(|dep| dep.path.contains("libnoise")),
@@ -202,24 +234,16 @@ mod local_remote {
                 .any(|file| file.path.ends_with("src/lib.rs"))
         );
 
-        let cache = ResultCache::open(&root.join("cache"), 32 * 1024 * 1024).unwrap();
-        for entry in fs::read_dir(&deps).unwrap() {
-            let path = entry.unwrap().path();
-            if path.is_file() {
-                cache.cas().put_file(&path).unwrap();
-            }
-        }
-
-        let bundle = encode_plan(&plan).unwrap();
-        let bundle_path = root.join("bundle");
-        fs::write(&bundle_path, &bundle).unwrap();
-        let bundle_hash = hash_bytes(&bundle);
-        let (_, bundle_len) = hash_file(&bundle_path).unwrap();
-        let job = TaskJob::from_bundle_file(
-            &bundle_path,
-            task_id,
-            bundle_hash,
-            bundle_len,
+        let plan_bytes = encode_plan(&plan).unwrap();
+        let plan_path = root.join("plan");
+        fs::write(&plan_path, &plan_bytes).unwrap();
+        let plan_hash = hash_bytes(&plan_bytes);
+        let (_, plan_len) = hash_file(&plan_path).unwrap();
+        let job = TaskJob::from_plan_file(
+            &plan_path,
+            unit,
+            plan_hash,
+            plan_len,
             root.join("task"),
             manifest.toolchain_id.clone(),
             manifest.target.clone(),
@@ -230,16 +254,16 @@ mod local_remote {
         let result =
             executor::execute_job(&job, "rustc", &cache, &workspace, TaskSource::Local).unwrap();
         assert_eq!(result.exit_code, 0);
-        assert!(job.prepare(cache.cas()).unwrap().prepared.out_dir.join("libdemo.rlib").is_file());
+        assert!(job.prepare(&cache).unwrap().prepared.out_dir.join("libdemo.rlib").is_file());
     }
 
     #[tokio::test]
     async fn local_coordinator_uses_provider_lease() {
         let (_root, cache_dir, job) = project("local-coordinator");
-        let cache = Arc::new(ResultCache::open(&cache_dir, 32 * 1024 * 1024).unwrap());
+        let cache = Arc::new(UnitCache::open(&cache_dir, 32 * 1024 * 1024).unwrap());
         let workspace = Arc::new(Workspace::new(&cache_dir));
         let provider = Arc::new(Provider::new(PeerId::new("local"), 1));
-        let task_id = TaskId(job.task_id);
+        let unit = job.unit;
 
         let coordinator = Coordinator::new(
             provider.clone(),
@@ -259,14 +283,14 @@ mod local_remote {
             .unwrap();
         assert_eq!(result.exit_code, 0);
         assert!(!result.cache_hit);
-        assert!(cache.lookup(&task_id.0).is_some());
-        assert!(provider.task_entry(&task_id).is_none());
+        assert!(cache.lookup(&unit).is_some());
+        assert!(provider.task_entry(&unit).is_none());
     }
 
     #[tokio::test]
     async fn scheduler_runs_local_origin_from_queue() {
         let (_root, cache_dir, job) = project("scheduler-local");
-        let cache = Arc::new(ResultCache::open(&cache_dir, 32 * 1024 * 1024).unwrap());
+        let cache = Arc::new(UnitCache::open(&cache_dir, 32 * 1024 * 1024).unwrap());
         let workspace = Arc::new(Workspace::new(&cache_dir));
         let provider = Arc::new(Provider::new(PeerId::new("local"), 1));
         let queue = Arc::new(crate::scheduler::TaskQueue::new());
@@ -299,36 +323,36 @@ mod local_remote {
             .unwrap()
             .unwrap();
         assert_eq!(result.exit_code, 0);
-        assert!(cache.lookup(&result.action_digest).is_some());
+        assert!(cache.lookup(&result.unit).is_some());
 
         let _ = shutdown_tx.send(true);
         let _ = scheduler_task.await;
     }
 
     #[tokio::test]
-    async fn remote_cache_hint_hits_when_provider_full() {
+    async fn remote_unit_hint_hits_when_provider_full() {
         let (_root, cache_dir, job) = project("remote-cache-full");
-        let cache = Arc::new(ResultCache::open(&cache_dir, 32 * 1024 * 1024).unwrap());
+        let cache = Arc::new(UnitCache::open(&cache_dir, 32 * 1024 * 1024).unwrap());
         let workspace = Arc::new(Workspace::new(&cache_dir));
 
-        let digest = job.task_id;
+        let unit = job.unit;
         let payload = b"remote cached rlib";
-        let blob = cache.cas().put_bytes(payload).unwrap();
-        let output = OutputRef {
+        let artifact = ArtifactRef {
             path: "libdemo.rlib".into(),
-            hash: blob.hash,
-            size: blob.size,
+            size: payload.len() as u64,
             mode: 0o644,
+            checksum: hash_bytes(payload),
         };
         let remote = PeerId::new("provider-full");
         let mock = Arc::new(MockControl::new(vec![
             Ok(AppResponse::Cached {
-                task_id: TaskId(digest),
-                outputs: vec![output],
+                unit,
+                artifacts: vec![artifact],
                 lease_id: LeaseId::new(),
             }),
             Ok(AppResponse::Chunk {
-                hash: blob.hash,
+                unit,
+                path: "libdemo.rlib".into(),
                 offset: 0,
                 data: payload.to_vec(),
             }),
@@ -342,7 +366,7 @@ mod local_remote {
         let consumer = Arc::new(Consumer::new());
         consumer.record_subscribed(remote.clone(), 1);
         consumer.apply_capacity(remote.clone(), 1, 0, 0, false);
-        consumer.record_remote_cache(digest, &remote);
+        consumer.record_unit_source(unit, &remote);
 
         let coordinator = Coordinator::new(
             provider,
@@ -352,22 +376,19 @@ mod local_remote {
             control,
             ServiceConfig::default(),
         );
-        let outputs = coordinator
-            .import_cached(digest)
-            .await
-            .expect("remote cache hit");
-        assert_eq!(outputs.len(), 1);
-        assert!(cache.lookup(&digest).is_some());
+        let artifacts = coordinator.import_unit(unit).await.expect("unit import");
+        assert_eq!(artifacts.len(), 1);
+        assert!(cache.lookup(&unit).is_some());
         assert_eq!(mock.sent().len(), 3);
-        assert!(matches!(mock.sent()[0].1, AppRequest::FetchCached { .. }));
+        assert!(matches!(mock.sent()[0].1, AppRequest::FetchUnit { .. }));
     }
 
     #[tokio::test]
-    async fn stale_remote_cache_hint_is_removed() {
+    async fn stale_remote_unit_hint_is_removed() {
         let (_root, cache_dir, job) = project("remote-cache-stale");
-        let cache = Arc::new(ResultCache::open(&cache_dir, 32 * 1024 * 1024).unwrap());
+        let cache = Arc::new(UnitCache::open(&cache_dir, 32 * 1024 * 1024).unwrap());
         let workspace = Arc::new(Workspace::new(&cache_dir));
-        let digest = job.task_id;
+        let unit = job.unit;
         let remote = PeerId::new("provider-stale");
         let mock = Arc::new(MockControl::new(vec![Ok(AppResponse::Busy {
             retry_after_ms: 1,
@@ -378,7 +399,7 @@ mod local_remote {
         let provider = Arc::new(Provider::new(PeerId::new("local"), 1));
         provider.set_capacity(1, 1);
         let consumer = Arc::new(Consumer::new());
-        consumer.record_remote_cache(digest, &remote);
+        consumer.record_unit_source(unit, &remote);
 
         let coordinator = Coordinator::new(
             provider,
@@ -388,36 +409,36 @@ mod local_remote {
             control,
             ServiceConfig::default(),
         );
-        assert!(coordinator.import_cached(digest).await.is_none());
+        assert!(coordinator.import_unit(unit).await.is_none());
         assert_eq!(mock.sent().len(), 1);
-        assert!(consumer.remote_cache_providers(&digest).is_empty());
+        assert!(consumer.unit_sources_of(&unit).is_empty());
     }
 
     #[tokio::test]
-    async fn remote_cached_result_is_imported() {
+    async fn remote_unit_is_imported() {
         let (_root, cache_dir, job) = project("remote");
-        let cache = Arc::new(ResultCache::open(&cache_dir, 32 * 1024 * 1024).unwrap());
+        let cache = Arc::new(UnitCache::open(&cache_dir, 32 * 1024 * 1024).unwrap());
         let workspace = Arc::new(Workspace::new(&cache_dir));
 
-        let digest = job.task_id;
-        let out_dir = job.prepare(cache.cas()).unwrap().prepared.out_dir.clone();
+        let unit = job.unit;
+        let out_dir = job.prepare(&cache).unwrap().prepared.out_dir.clone();
         let payload = b"remote rlib bytes";
-        let blob = cache.cas().put_bytes(payload).unwrap();
-        let output = OutputRef {
+        let artifact = ArtifactRef {
             path: "libdemo.rlib".into(),
-            hash: blob.hash,
-            size: blob.size,
+            size: payload.len() as u64,
             mode: 0o644,
+            checksum: hash_bytes(payload),
         };
 
         let mock = Arc::new(MockControl::new(vec![
             Ok(AppResponse::Cached {
-                task_id: TaskId(digest),
-                outputs: vec![output],
+                unit,
+                artifacts: vec![artifact],
                 lease_id: LeaseId::new(),
             }),
             Ok(AppResponse::Chunk {
-                hash: blob.hash,
+                unit,
+                path: "libdemo.rlib".into(),
                 offset: 0,
                 data: payload.to_vec(),
             }),
@@ -432,7 +453,7 @@ mod local_remote {
         let remote = PeerId::new("provider");
         consumer.record_subscribed(remote.clone(), 1);
         consumer.apply_capacity(remote.clone(), 1, 1, 0, true);
-        consumer.record_remote_cache(digest, &remote);
+        consumer.record_unit_source(unit, &remote);
 
         let coordinator = Coordinator::new(
             provider,
@@ -442,13 +463,10 @@ mod local_remote {
             control,
             ServiceConfig::default(),
         );
-        let outputs = coordinator
-            .import_cached(digest)
-            .await
-            .expect("remote cache hit");
-        assert_eq!(outputs.len(), 1);
+        let artifacts = coordinator.import_unit(unit).await.expect("unit import");
+        assert_eq!(artifacts.len(), 1);
         assert!(!out_dir.join("libdemo.rlib").exists());
-        assert!(cache.lookup(&digest).is_some());
+        assert!(cache.lookup(&unit).is_some());
         assert_eq!(mock.sent().len(), 3);
     }
 
@@ -457,7 +475,7 @@ mod local_remote {
         let (_root0, cache_dir, job0) = project_with("admit-0", "demo0");
         let (_r1, _, job1) = project_with("admit-1", "demo1");
         let (_r2, _, job2) = project_with("admit-2", "demo2");
-        let cache = Arc::new(ResultCache::open(&cache_dir, 32 * 1024 * 1024).unwrap());
+        let cache = Arc::new(UnitCache::open(&cache_dir, 32 * 1024 * 1024).unwrap());
         let workspace = Arc::new(Workspace::new(&cache_dir));
         let provider = Arc::new(Provider::new(PeerId::new("local"), 1));
         let queue = Arc::new(crate::scheduler::TaskQueue::new());
@@ -500,7 +518,7 @@ mod local_remote {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn busy_queue_waits_for_capacity() {
         let (_root, cache_dir, job) = project_with("busy-wait", "demob");
-        let cache = Arc::new(ResultCache::open(&cache_dir, 32 * 1024 * 1024).unwrap());
+        let cache = Arc::new(UnitCache::open(&cache_dir, 32 * 1024 * 1024).unwrap());
         let workspace = Arc::new(Workspace::new(&cache_dir));
         let provider = Arc::new(Provider::new(PeerId::new("local"), 1));
         provider.set_capacity(1, 0);

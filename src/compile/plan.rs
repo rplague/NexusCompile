@@ -1,4 +1,4 @@
-//! Transfer bundle for one remote compile task.
+//! Unit plan: the inputs one unit needs, and how to materialize them.
 
 use std::collections::HashMap;
 use std::fs;
@@ -8,42 +8,45 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::compile::hash::{hash_file, hex_hash};
-use crate::compile::cas::Cas;
 use crate::compile::manifest::ActionManifest;
+use crate::compile::unit_cache::UnitCache;
 use crate::compile::{TaskError, TaskRequirements, ToolchainRequirement, review_task};
-use crate::compile_protocol::Hash32;
+use crate::compile_protocol::{Hash32, UnitHash};
 use crate::log::{LogLevel, LogStruct};
 use crate::util::args;
 use crate::util::fs::{file_mode, set_mode};
 use crate::util::path::{resolve_path, safe_relative};
 
-pub const BUNDLE_SCHEMA: u16 = 4;
+pub const PLAN_SCHEMA: u16 = 5;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BundleFile {
+pub struct InlineFile {
     pub path: String,
     pub mode: u32,
     #[serde(with = "serde_bytes")]
     pub data: Vec<u8>,
 }
 
-/// One artifact of a unit plan: content-addressed, fetched by the provider.
+/// One dependency artifact, addressed by the unit that produced it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PlanFile {
+pub struct UnitRef {
+    /// Producing unit.
+    pub unit: UnitHash,
+    /// Artifact path inside that unit.
+    pub name: String,
+    /// Where the artifact is placed in this unit's work directory.
     pub path: String,
     pub mode: u32,
-    pub hash: Hash32,
-    pub size: u64,
 }
 
 /// The inputs of one unit: its own sources inline, its dependency artifacts by
-/// content hash.
+/// producing unit.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskPlan {
     pub schema: u16,
     pub manifest: ActionManifest,
-    pub inline: Vec<BundleFile>,
-    pub deps: Vec<PlanFile>,
+    pub inline: Vec<InlineFile>,
+    pub deps: Vec<UnitRef>,
 }
 
 pub fn encode_plan(plan: &TaskPlan) -> Result<Vec<u8>, String> {
@@ -55,121 +58,14 @@ pub fn encode_plan(plan: &TaskPlan) -> Result<Vec<u8>, String> {
 pub fn decode_plan(bytes: &[u8]) -> Result<TaskPlan, String> {
     let plan: TaskPlan =
         ciborium::de::from_reader(bytes).map_err(|e| format!("decode unit plan: {e}"))?;
-    if plan.schema != BUNDLE_SCHEMA {
+    if plan.schema != PLAN_SCHEMA {
         return Err(format!("unsupported unit plan schema {}", plan.schema));
     }
     Ok(plan)
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TaskBundle {
-    pub schema: u16,
-    pub manifest: ActionManifest,
-    pub files: Vec<BundleFile>,
-}
-
-pub fn build_bundle(
-    cwd: &Path,
-    args: &[String],
-    env: &HashMap<String, String>,
-    manifest: &ActionManifest,
-) -> Result<Vec<u8>, String> {
-    let manifest_dir = env
-        .get("CARGO_MANIFEST_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| cwd.to_path_buf());
-    let out_dir = env
-        .get("OUT_DIR")
-        .cloned()
-        .or_else(|| args::value(args, "--out-dir"))
-        .ok_or_else(|| "missing --out-dir / OUT_DIR".to_string())?;
-    let out_dir = resolve_path(cwd, &out_dir);
-
-    let externs = extern_paths(cwd, args);
-    let deps = link_paths(cwd, args);
-    let source = args
-        .iter()
-        .rev()
-        .find(|arg| !arg.starts_with('-') && resolve_path(cwd, arg).is_file())
-        .map(|arg| resolve_path(cwd, arg));
-
-    let mut files = Vec::with_capacity(manifest.inputs.len());
-    for input in &manifest.inputs {
-        let path = if let Some(rest) = input.path.strip_prefix("pkg/") {
-            manifest_dir.join(rest)
-        } else if let Some(rest) = input.path.strip_prefix("out/") {
-            out_dir.join(rest)
-        } else if let Some(rest) = input.path.strip_prefix("unit/") {
-            cwd.join(rest)
-        } else if let Some(rest) = input.path.strip_prefix("deps/") {
-            let (kind, name) = rest
-                .split_once('/')
-                .ok_or_else(|| format!("invalid dependency path {}", input.path))?;
-            deps.iter()
-                .filter(|(dep_kind, _)| dep_kind == kind)
-                .map(|(_, path)| path.join(name))
-                .find(|path| path.is_file())
-                .ok_or_else(|| format!("missing dependency path {kind}/{name}"))?
-        } else if let Some(name) = input.path.strip_prefix("extern/") {
-            externs
-                .get(name)
-                .cloned()
-                .ok_or_else(|| format!("missing extern {name}"))?
-        } else if let Some(name) = input.path.strip_prefix("source/") {
-            source
-                .as_ref()
-                .filter(|path| {
-                    path.file_name()
-                        .map(|file| file.to_string_lossy() == name)
-                        .unwrap_or(false)
-                })
-                .cloned()
-                .ok_or_else(|| format!("missing source {name}"))?
-        } else {
-            return Err(format!("unknown input path {}", input.path));
-        };
-
-        let data = fs::read(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
-        let digest = crate::compile::hash::hash_bytes(&data);
-        crate::compile::manifest::scan_log(
-            "bundle",
-            &path,
-            &input.path,
-            &digest,
-            data.len() as u64,
-        );
-        let bundle_path = if input.path.starts_with("extern/") {
-            path.file_name()
-                .map(|name| format!("extern/{}", name.to_string_lossy()))
-                .unwrap_or_else(|| input.path.clone())
-        } else {
-            input.path.clone()
-        };
-        files.push(BundleFile {
-            path: bundle_path,
-            mode: file_mode(&path),
-            data,
-        });
-    }
-
-    let bundle = TaskBundle {
-        schema: BUNDLE_SCHEMA,
-        manifest: manifest.clone(),
-        files,
-    };
-    let mut bytes = Vec::new();
-    ciborium::ser::into_writer(&bundle, &mut bytes)
-        .map_err(|e| format!("encode task bundle: {e}"))?;
-    Ok(bytes)
-}
-
-/// Inputs the plan carries verbatim instead of referencing by content hash.
-fn is_inline_input(path: &str) -> bool {
-    path.starts_with("pkg/") || path.starts_with("out/") || path.starts_with("unit/")
-}
-
-/// Describe one unit's inputs: its own sources inline, its dependency artifacts
-/// by content hash.
+/// Describe one unit's inputs: its own sources inline, its dependency
+/// artifacts by the unit that produced them.
 pub fn build_plan(
     cwd: &Path,
     args: &[String],
@@ -233,7 +129,7 @@ pub fn build_plan(
             return Err(format!("unknown input path {}", input.path));
         };
 
-        let bundle_path = if input.path.starts_with("extern/") {
+        let plan_path = if input.path.starts_with("extern/") {
             real.file_name()
                 .map(|name| format!("extern/{}", name.to_string_lossy()))
                 .unwrap_or_else(|| input.path.clone())
@@ -242,47 +138,39 @@ pub fn build_plan(
         };
         let mode = file_mode(&real);
 
-        if is_inline_input(&input.path) {
-            let data = fs::read(&real).map_err(|e| format!("read {}: {e}", real.display()))?;
-            inline.push(BundleFile {
-                path: bundle_path,
+        if let Some(unit) = input.unit {
+            let name = real
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .ok_or_else(|| format!("missing file name for {}", real.display()))?;
+            referenced.push(UnitRef {
+                unit,
+                name,
+                path: plan_path,
                 mode,
-                data,
             });
             continue;
         }
 
-        let size = fs::metadata(&real)
-            .map_err(|e| format!("stat {}: {e}", real.display()))?
-            .len();
-        referenced.push(PlanFile {
-            path: bundle_path,
+        let data = fs::read(&real).map_err(|e| format!("read {}: {e}", real.display()))?;
+        inline.push(InlineFile {
+            path: plan_path,
             mode,
-            hash: input.hash,
-            size,
+            data,
         });
     }
 
     Ok(TaskPlan {
-        schema: BUNDLE_SCHEMA,
+        schema: PLAN_SCHEMA,
         manifest: manifest.clone(),
         inline,
         deps: referenced,
     })
 }
 
-pub fn decode_bundle(bytes: &[u8]) -> Result<TaskBundle, String> {
-    let bundle: TaskBundle =
-        ciborium::de::from_reader(bytes).map_err(|e| format!("decode task bundle: {e}"))?;
-    if bundle.schema != BUNDLE_SCHEMA {
-        return Err(format!("unsupported bundle schema {}", bundle.schema));
-    }
-    Ok(bundle)
-}
-
 /// Materialize a unit plan: sources from the plan, dependency artifacts from
-/// the content-addressed cache.
-pub fn materialize_plan(plan: &TaskPlan, cas: &Cas, root: &Path) -> io::Result<()> {
+/// the unit store.
+pub fn materialize_plan(plan: &TaskPlan, cache: &UnitCache, root: &Path) -> io::Result<()> {
     fs::create_dir_all(root.join("deps/dependency"))?;
     fs::create_dir_all(root.join("deps/native"))?;
     for file in &plan.inline {
@@ -295,39 +183,42 @@ pub fn materialize_plan(plan: &TaskPlan, cas: &Cas, root: &Path) -> io::Result<(
         fs::write(&target, &file.data)?;
         set_mode(&target, file.mode)?;
     }
-    for blob in &plan.deps {
-        let relative = safe_relative(&blob.path)
+    for dep in &plan.deps {
+        let relative = safe_relative(&dep.path)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "unsafe plan path"))?;
         let target = root.join(relative);
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent)?;
         }
-        let source = cas.blob_path(&blob.hash);
-        if fs::hard_link(&source, &target).is_err() {
-            fs::copy(&source, &target)?;
-        }
-        set_mode(&target, blob.mode)?;
+        let artifacts = cache.lookup(&dep.unit).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!(
+                    "unit_missing: {} for {}",
+                    hex_hash(&dep.unit.0),
+                    dep.path
+                ),
+            )
+        })?;
+        let artifact = artifacts
+            .iter()
+            .find(|artifact| artifact.path == dep.name)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!(
+                        "unit_missing: {} has no {}",
+                        hex_hash(&dep.unit.0),
+                        dep.name
+                    ),
+                )
+            })?;
+        cache.store().materialize(&dep.unit, artifact, &target)?;
     }
     Ok(())
 }
 
-pub fn materialize_bundle(bundle: &TaskBundle, root: &Path) -> io::Result<()> {
-    fs::create_dir_all(root.join("deps/dependency"))?;
-    fs::create_dir_all(root.join("deps/native"))?;
-    for file in &bundle.files {
-        let relative = safe_relative(&file.path)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "unsafe bundle path"))?;
-        let target = root.join(relative);
-        if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        fs::write(&target, &file.data)?;
-        set_mode(&target, file.mode)?;
-    }
-    Ok(())
-}
-
-/// Rewrite `--extern` paths to the actual file names materialized from a bundle.
+/// Rewrite `--extern` paths to the actual file names materialized from a plan.
 #[derive(Debug)]
 pub struct PreparedTask {
     pub cwd: PathBuf,
@@ -339,10 +230,10 @@ pub struct PreparedTask {
 /// A task that has been accepted into the queue but not yet decoded.
 #[derive(Debug)]
 pub struct TaskJob {
-    pub task_id: Hash32,
-    pub bundle_hash: Hash32,
-    pub bundle_size: u64,
-    pub bundle_bytes: Vec<u8>,
+    pub unit: UnitHash,
+    pub plan_hash: Hash32,
+    pub plan_size: u64,
+    pub plan_bytes: Vec<u8>,
     pub work_dir: PathBuf,
     pub requirements: TaskRequirements,
 }
@@ -356,37 +247,37 @@ pub struct PreparedJob {
 }
 
 impl TaskJob {
-    pub fn from_bundle_file(
-        bundle_path: &Path,
-        task_id: Hash32,
-        bundle_hash: Hash32,
-        bundle_len: u64,
+    pub fn from_plan_file(
+        plan_path: &Path,
+        unit: UnitHash,
+        plan_hash: Hash32,
+        plan_len: u64,
         work_dir: PathBuf,
         toolchain_id: String,
         target: String,
     ) -> Result<Self, TaskError> {
-        let metadata = fs::metadata(bundle_path)
-            .map_err(|error| TaskError::new("bundle_error", format!("read bundle: {error}")))?;
-        if metadata.len() != bundle_len {
-            return Err(TaskError::new("bundle_error", "bundle size mismatch"));
+        let metadata = fs::metadata(plan_path)
+            .map_err(|error| TaskError::new("plan_error", format!("read unit plan: {error}")))?;
+        if metadata.len() != plan_len {
+            return Err(TaskError::new("plan_error", "plan size mismatch"));
         }
-        let (actual_hash, _) = hash_file(bundle_path)
-            .map_err(|error| TaskError::new("bundle_error", format!("hash bundle: {error}")))?;
-        if actual_hash != bundle_hash {
-            return Err(TaskError::new("bundle_error", "bundle hash mismatch"));
+        let (actual_hash, _) = hash_file(plan_path)
+            .map_err(|error| TaskError::new("plan_error", format!("hash unit plan: {error}")))?;
+        if actual_hash != plan_hash {
+            return Err(TaskError::new("plan_error", "plan hash mismatch"));
         }
-        let bundle_bytes = fs::read(bundle_path)
-            .map_err(|error| TaskError::new("bundle_error", format!("read bundle: {error}")))?;
+        let plan_bytes = fs::read(plan_path)
+            .map_err(|error| TaskError::new("plan_error", format!("read unit plan: {error}")))?;
 
         Ok(Self {
-            task_id,
-            bundle_hash,
-            bundle_size: bundle_len,
-            bundle_bytes,
+            unit,
+            plan_hash,
+            plan_size: plan_len,
+            plan_bytes,
             work_dir,
             requirements: TaskRequirements {
-                task_id,
-                bundle_hash,
+                unit,
+                plan_hash,
                 toolchain: ToolchainRequirement {
                     id: toolchain_id,
                     target,
@@ -397,9 +288,9 @@ impl TaskJob {
     }
 
     /// Decode, validate, and materialize the plan. Called once a slot is assigned.
-    pub fn prepare(&self, cas: &Cas) -> Result<PreparedJob, TaskError> {
-        let plan = decode_plan(&self.bundle_bytes)
-            .map_err(|error| TaskError::new("bundle_error", error))?;
+    pub fn prepare(&self, cache: &UnitCache) -> Result<PreparedJob, TaskError> {
+        let plan = decode_plan(&self.plan_bytes)
+            .map_err(|error| TaskError::new("plan_error", error))?;
         let digest = plan
             .manifest
             .digest()
@@ -416,24 +307,24 @@ impl TaskJob {
             )
             .emit();
         }
-        if digest != self.task_id {
+        if UnitHash(digest) != self.unit {
             return Err(TaskError::new("manifest_error", "manifest digest mismatch"));
         }
-        review_task(&plan.manifest, self.bundle_hash)
+        review_task(&plan.manifest, self.plan_hash)
             .map_err(|error| TaskError::new(error.code, error.message))?;
 
         let work_out = self.work_dir.join("out");
         let work_extern = self.work_dir.join("extern");
         fs::create_dir_all(&self.work_dir)
-            .and_then(|_| materialize_plan(&plan, cas, &self.work_dir))
+            .and_then(|_| materialize_plan(&plan, cache, &self.work_dir))
             .and_then(|_| fs::create_dir_all(&work_out))
             .and_then(|_| fs::create_dir_all(&work_extern))
             .and_then(|_| fs::create_dir_all(self.work_dir.join("target")))
             .map_err(|error| {
-                TaskError::new("bundle_error", format!("materialize plan: {error}"))
+                TaskError::new("plan_error", format!("materialize plan: {error}"))
             })?;
         let prepared = prepare_task(&plan.manifest, &self.work_dir)
-            .map_err(|error| TaskError::new("bundle_error", error))?;
+            .map_err(|error| TaskError::new("plan_error", error))?;
 
         let file_count = plan.inline.len() + plan.deps.len();
         Ok(PreparedJob {
@@ -679,23 +570,11 @@ mod tests {
         }
     }
 
-    fn bundle(schema: u16, path: &str) -> TaskBundle {
-        TaskBundle {
-            schema,
-            manifest: manifest(),
-            files: vec![BundleFile {
-                path: path.into(),
-                mode: 0o644,
-                data: b"pub fn f() {}\n".to_vec(),
-            }],
-        }
-    }
-
     fn plan(schema: u16, path: &str) -> TaskPlan {
         TaskPlan {
             schema,
             manifest: manifest(),
-            inline: vec![BundleFile {
+            inline: vec![InlineFile {
                 path: path.into(),
                 mode: 0o644,
                 data: b"pub fn f() {}\n".to_vec(),
@@ -704,13 +583,13 @@ mod tests {
         }
     }
 
-    fn cas_for(root: &TempDir) -> Cas {
-        Cas::new(root.join("cas"))
+    fn cache_for(root: &TempDir) -> UnitCache {
+        UnitCache::open(root.join("cache"), 64 * 1024 * 1024).unwrap()
     }
 
     #[test]
     fn plan_round_trip() {
-        let plan = plan(BUNDLE_SCHEMA, "pkg/src/lib.rs");
+        let plan = plan(PLAN_SCHEMA, "pkg/src/lib.rs");
         let bytes = encode_plan(&plan).unwrap();
         assert_eq!(decode_plan(&bytes).unwrap(), plan);
     }
@@ -718,7 +597,7 @@ mod tests {
     #[test]
     fn plan_rejects_old_schema() {
         let mut bytes = Vec::new();
-        ciborium::ser::into_writer(&plan(BUNDLE_SCHEMA - 1, "pkg/src/lib.rs"), &mut bytes).unwrap();
+        ciborium::ser::into_writer(&plan(PLAN_SCHEMA - 1, "pkg/src/lib.rs"), &mut bytes).unwrap();
         assert!(decode_plan(&bytes).is_err(), "case: unsupported schema");
     }
 
@@ -739,21 +618,18 @@ mod tests {
         manifest.inputs = vec![
             InputBlob {
                 path: "pkg/src/lib.rs".into(),
-                hash: Hash32([1; 32]),
+                unit: None,
                 size: 0,
-                identity: false,
             },
             InputBlob {
                 path: "pkg/src/a.rs".into(),
-                hash: Hash32([2; 32]),
+                unit: None,
                 size: 0,
-                identity: false,
             },
             InputBlob {
                 path: "deps/dependency/libdep.rlib".into(),
-                hash: Hash32([3; 32]),
+                unit: Some(UnitHash(Hash32([3; 32]))),
                 size: 0,
-                identity: false,
             },
         ];
         let env = HashMap::from([
@@ -774,8 +650,8 @@ mod tests {
         let unit = build_plan(&project, &args, &env, &manifest).unwrap();
         assert_eq!(unit.inline.len(), 2);
         assert_eq!(unit.deps.len(), 1);
-        assert_eq!(unit.deps[0].hash, Hash32([3; 32]));
-        assert_eq!(unit.deps[0].size, 10);
+        assert_eq!(unit.deps[0].unit, UnitHash(Hash32([3; 32])));
+        assert_eq!(unit.deps[0].name, "libdep.rlib");
         assert_eq!(unit.deps[0].path, "deps/dependency/libdep.rlib");
     }
 
@@ -784,11 +660,11 @@ mod tests {
         let root = TempDir::new("plan-unsafe");
         let work = root.join("work");
         fs::create_dir_all(&work).unwrap();
-        let cas = cas_for(&root);
+        let cache = cache_for(&root);
 
         for path in ["../escape", "/tmp/escape", "a/../../escape"] {
             assert!(
-                materialize_plan(&plan(BUNDLE_SCHEMA, path), &cas, &work).is_err(),
+                materialize_plan(&plan(PLAN_SCHEMA, path), &cache, &work).is_err(),
                 "case: {path}"
             );
             assert!(!work.join("escape").exists(), "case: {path} escaped");
@@ -796,36 +672,59 @@ mod tests {
     }
 
     #[test]
-    fn materialize_plan_hardlinks_cas_blob() {
-        use std::os::unix::fs::MetadataExt;
-
-        let root = TempDir::new("plan-hardlink");
+    fn materialize_plan_copies_unit_artifact() {
+        let root = TempDir::new("plan-artifact");
         let work = root.join("work");
-        let cas = cas_for(&root);
-        let blob = cas.put_bytes(b"rlib bytes").unwrap();
-        let mut unit = plan(BUNDLE_SCHEMA, "pkg/src/lib.rs");
-        unit.deps.push(PlanFile {
+        let cache = cache_for(&root);
+        let dep = UnitHash(Hash32([7; 32]));
+        let stored = cache.store().put_bytes(&dep, "libdep.rlib", b"rlib bytes").unwrap();
+        cache
+            .store_unit(
+                dep,
+                vec![crate::compile_protocol::ArtifactRef {
+                    path: "libdep.rlib".into(),
+                    size: stored.size,
+                    mode: 0o644,
+                    checksum: stored.checksum,
+                }],
+            )
+            .unwrap();
+
+        let mut unit = plan(PLAN_SCHEMA, "pkg/src/lib.rs");
+        unit.deps.push(UnitRef {
+            unit: dep,
+            name: "libdep.rlib".into(),
             path: "deps/dependency/libdep.rlib".into(),
             mode: 0o644,
-            hash: blob.hash,
-            size: blob.size,
         });
 
-        materialize_plan(&unit, &cas, &work).unwrap();
-
-        let target = work.join("deps/dependency/libdep.rlib");
-        let source = cas.blob_path(&blob.hash);
-        assert_eq!(fs::read(&target).unwrap(), b"rlib bytes");
+        materialize_plan(&unit, &cache, &work).unwrap();
         assert_eq!(
-            fs::metadata(&target).unwrap().ino(),
-            fs::metadata(&source).unwrap().ino(),
-            "artifact must be hard-linked from the cache"
+            fs::read(work.join("deps/dependency/libdep.rlib")).unwrap(),
+            b"rlib bytes"
         );
     }
 
     #[test]
+    fn materialize_plan_reports_missing_unit() {
+        let root = TempDir::new("plan-missing");
+        let work = root.join("work");
+        let cache = cache_for(&root);
+        let mut unit = plan(PLAN_SCHEMA, "pkg/src/lib.rs");
+        unit.deps.push(UnitRef {
+            unit: UnitHash(Hash32([8; 32])),
+            name: "libdep.rlib".into(),
+            path: "deps/dependency/libdep.rlib".into(),
+            mode: 0o644,
+        });
+
+        let error = materialize_plan(&unit, &cache, &work).unwrap_err();
+        assert!(error.to_string().contains("unit_missing"), "error: {error}");
+    }
+
+    #[test]
     fn prepare_task_and_substitute() {
-        let root = TempDir::new("bundle");
+        let root = TempDir::new("plan");
         let work = root.join("work");
         fs::create_dir_all(work.join("pkg/src")).unwrap();
         fs::create_dir_all(work.join("out")).unwrap();
@@ -855,41 +754,22 @@ mod tests {
     }
 
     #[test]
-    fn bundle_rejects_unsafe_paths_and_schema() {
-        let root = TempDir::new("bundle-unsafe");
-        let work = root.join("work");
-        fs::create_dir_all(&work).unwrap();
-
-        for path in ["../escape", "/tmp/escape", "a/../../escape"] {
-            assert!(
-                materialize_bundle(&bundle(BUNDLE_SCHEMA, path), &work).is_err(),
-                "case: {path}"
-            );
-            assert!(!work.join("escape").exists(), "case: {path} escaped");
-        }
-
-        let mut bytes = Vec::new();
-        ciborium::ser::into_writer(&bundle(BUNDLE_SCHEMA + 1, "pkg/src/lib.rs"), &mut bytes)
-            .unwrap();
-        assert!(decode_bundle(&bytes).is_err(), "case: unsupported schema");
-    }
-    #[test]
     fn task_job_prepare_rejects_unsupported_invocation() {
         let root = TempDir::new("task-job-unsupported");
-        let mut task = plan(BUNDLE_SCHEMA, "pkg/src/lib.rs");
+        let mut task = plan(PLAN_SCHEMA, "pkg/src/lib.rs");
         task.manifest.args[3] = "bin".into();
         let mut bytes = Vec::new();
         ciborium::ser::into_writer(&task, &mut bytes).unwrap();
-        let bundle_path = root.join("bundle");
-        fs::write(&bundle_path, &bytes).unwrap();
-        let task_id = task.manifest.digest().unwrap();
+        let plan_path = root.join("bundle");
+        fs::write(&plan_path, &bytes).unwrap();
+        let unit = UnitHash(task.manifest.digest().unwrap());
         let hash = crate::compile::hash::hash_bytes(&bytes);
         let work = root.join("work");
-        let cas = cas_for(&root);
+        let cache = cache_for(&root);
 
-        let job = TaskJob::from_bundle_file(
-            &bundle_path,
-            task_id,
+        let job = TaskJob::from_plan_file(
+            &plan_path,
+            unit,
             hash,
             bytes.len() as u64,
             work.clone(),
@@ -897,7 +777,7 @@ mod tests {
             String::new(),
         )
         .unwrap();
-        let error = job.prepare(&cas).unwrap_err();
+        let error = job.prepare(&cache).unwrap_err();
         assert_eq!(error.code, "unsupported");
         assert!(!work.exists());
     }
@@ -905,19 +785,19 @@ mod tests {
     #[test]
     fn task_job_defers_materialization_until_prepare() {
         let root = TempDir::new("task-job-defer");
-        let plan = plan(BUNDLE_SCHEMA, "pkg/src/lib.rs");
+        let plan = plan(PLAN_SCHEMA, "pkg/src/lib.rs");
         let mut bytes = Vec::new();
         ciborium::ser::into_writer(&plan, &mut bytes).unwrap();
-        let bundle_path = root.join("bundle");
-        fs::write(&bundle_path, &bytes).unwrap();
-        let task_id = plan.manifest.digest().unwrap();
+        let plan_path = root.join("bundle");
+        fs::write(&plan_path, &bytes).unwrap();
+        let unit = UnitHash(plan.manifest.digest().unwrap());
         let hash = crate::compile::hash::hash_bytes(&bytes);
         let work = root.join("work");
-        let cas = cas_for(&root);
+        let cache = cache_for(&root);
 
-        let job = TaskJob::from_bundle_file(
-            &bundle_path,
-            task_id,
+        let job = TaskJob::from_plan_file(
+            &plan_path,
+            unit,
             hash,
             bytes.len() as u64,
             work.clone(),
@@ -927,7 +807,7 @@ mod tests {
         .unwrap();
 
         assert!(!work.exists(), "绑定入队时不应展开文件");
-        let prepared = job.prepare(&cas).unwrap();
+        let prepared = job.prepare(&cache).unwrap();
         assert!(work.exists(), "分配到 slot 后才展开");
         assert!(prepared.prepared.out_dir.is_dir());
     }
@@ -935,19 +815,19 @@ mod tests {
     #[test]
     fn task_job_validates_bundle_identity() {
         let root = TempDir::new("task-job");
-        let plan = plan(BUNDLE_SCHEMA, "pkg/src/lib.rs");
+        let plan = plan(PLAN_SCHEMA, "pkg/src/lib.rs");
         let mut bytes = Vec::new();
         ciborium::ser::into_writer(&plan, &mut bytes).unwrap();
-        let bundle_path = root.join("bundle");
-        fs::write(&bundle_path, &bytes).unwrap();
-        let task_id = plan.manifest.digest().unwrap();
+        let plan_path = root.join("bundle");
+        fs::write(&plan_path, &bytes).unwrap();
+        let unit = UnitHash(plan.manifest.digest().unwrap());
         let hash = crate::compile::hash::hash_bytes(&bytes);
         let len = bytes.len() as u64;
         let work = root.join("work");
 
-        let job = TaskJob::from_bundle_file(
-            &bundle_path,
-            task_id,
+        let job = TaskJob::from_plan_file(
+            &plan_path,
+            unit,
             hash,
             len,
             work.clone(),
@@ -955,12 +835,12 @@ mod tests {
             String::new(),
         )
         .unwrap();
-        assert_eq!(job.task_id, task_id);
-        assert_eq!(job.bundle_bytes, bytes);
+        assert_eq!(job.unit, unit);
+        assert_eq!(job.plan_bytes, bytes);
 
-        let error = TaskJob::from_bundle_file(
-            &bundle_path,
-            task_id,
+        let error = TaskJob::from_plan_file(
+            &plan_path,
+            unit,
             Hash32([9; 32]),
             len,
             work.clone(),
@@ -968,11 +848,11 @@ mod tests {
             String::new(),
         )
         .unwrap_err();
-        assert_eq!(error.code, "bundle_error");
+        assert_eq!(error.code, "plan_error");
 
-        let error = TaskJob::from_bundle_file(
-            &bundle_path,
-            task_id,
+        let error = TaskJob::from_plan_file(
+            &plan_path,
+            unit,
             hash,
             len + 1,
             work,
@@ -980,6 +860,6 @@ mod tests {
             String::new(),
         )
         .unwrap_err();
-        assert_eq!(error.code, "bundle_error");
+        assert_eq!(error.code, "plan_error");
     }
 }

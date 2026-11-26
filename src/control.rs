@@ -110,7 +110,7 @@ pub async fn send(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::compile_protocol::{AppRequest, AppResponse, Hash32, TaskId};
+    use crate::compile_protocol::{AppRequest, AppResponse, Hash32, UnitHash};
     use crate::test_support::MockControl;
 
     #[tokio::test]
@@ -127,7 +127,7 @@ mod tests {
             "rustc-pool",
             &peer,
             AppRequest::Status {
-                task_id: TaskId(Hash32([1; 32])),
+                unit: UnitHash(Hash32([1; 32])),
             },
         )
         .await
@@ -143,7 +143,7 @@ mod tests {
             "rustc-pool",
             &PeerId::new("peer"),
             AppRequest::Status {
-                task_id: TaskId(Hash32([2; 32])),
+                unit: UnitHash(Hash32([2; 32])),
             },
         )
         .await

@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
-use crate::compile_protocol::{AppResponse, ErrorCode, Hash32, PeerId, ToolchainCapability};
+use crate::compile_protocol::{AppResponse, ErrorCode, PeerId, ToolchainCapability, UnitHash};
 use crate::util::time::now_ms;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -21,7 +21,8 @@ pub struct ProviderView {
 #[derive(Debug, Default)]
 struct Inner {
     providers: HashMap<PeerId, ProviderView>,
-    remote_cache: HashMap<Hash32, Vec<PeerId>>,
+    /// Peers that hold a given unit, keyed by unit hash.
+    unit_sources: HashMap<UnitHash, Vec<PeerId>>,
 }
 
 /// Consumer role: tracks subscribed providers and their last capacity update.
@@ -106,7 +107,7 @@ impl Consumer {
     pub fn remove_provider(&self, provider: &PeerId) {
         let mut inner = self.write();
         inner.providers.remove(provider);
-        forget_remote_provider(&mut inner, provider);
+        forget_provider_sources(&mut inner, provider);
     }
 
     pub fn expire_providers(&self, now: u64, ttl_ms: u64) -> Vec<PeerId> {
@@ -120,7 +121,7 @@ impl Consumer {
 
         for peer in &expired {
             inner.providers.remove(peer);
-            forget_remote_provider(&mut inner, peer);
+            forget_provider_sources(&mut inner, peer);
         }
         expired
     }
@@ -129,33 +130,33 @@ impl Consumer {
         self.read().providers.values().cloned().collect()
     }
 
-    pub fn record_remote_cache(&self, task_id: Hash32, provider: &PeerId) {
+    pub fn record_unit_source(&self, unit: UnitHash, provider: &PeerId) {
         let mut inner = self.write();
-        let providers = inner.remote_cache.entry(task_id).or_default();
+        let providers = inner.unit_sources.entry(unit).or_default();
         if !providers.iter().any(|p| p == provider) {
             providers.push(provider.clone());
         }
     }
 
-    pub fn remote_cache_providers(&self, task_id: &Hash32) -> Vec<PeerId> {
+    pub fn unit_sources_of(&self, unit: &UnitHash) -> Vec<PeerId> {
         self.read()
-            .remote_cache
-            .get(task_id)
+            .unit_sources
+            .get(unit)
             .cloned()
             .unwrap_or_default()
     }
 
-    pub fn remove_remote_cache(&self, task_id: &Hash32, provider: &PeerId) {
+    pub fn forget_unit_source(&self, unit: &UnitHash, provider: &PeerId) {
         let mut inner = self.write();
         let empty = {
-            let Some(providers) = inner.remote_cache.get_mut(task_id) else {
+            let Some(providers) = inner.unit_sources.get_mut(unit) else {
                 return;
             };
             providers.retain(|p| p != provider);
             providers.is_empty()
         };
         if empty {
-            inner.remote_cache.remove(task_id);
+            inner.unit_sources.remove(unit);
         }
     }
 
@@ -172,7 +173,7 @@ impl Consumer {
         let mut inner = self.write();
         let peers: Vec<PeerId> = inner.providers.keys().cloned().collect();
         inner.providers.clear();
-        inner.remote_cache.clear();
+        inner.unit_sources.clear();
         peers
     }
 
@@ -185,8 +186,8 @@ impl Consumer {
     }
 }
 
-fn forget_remote_provider(inner: &mut Inner, provider: &PeerId) {
-    inner.remote_cache.retain(|_, providers| {
+fn forget_provider_sources(inner: &mut Inner, provider: &PeerId) {
+    inner.unit_sources.retain(|_, providers| {
         providers.retain(|p| p != provider);
         !providers.is_empty()
     });
@@ -195,6 +196,7 @@ fn forget_remote_provider(inner: &mut Inner, provider: &PeerId) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::compile_protocol::Hash32;
 
     fn peer(value: &str) -> PeerId {
         PeerId::new(value)
@@ -248,47 +250,44 @@ mod tests {
     }
 
     #[test]
-    fn remote_cache_hints_are_recorded_and_removed() {
+    fn unit_sources_are_recorded_and_removed() {
         let consumer = Consumer::new();
-        let task_id = Hash32([7; 32]);
+        let unit = UnitHash(Hash32([7; 32]));
         let first = peer("provider-a");
         let second = peer("provider-b");
 
-        consumer.record_remote_cache(task_id, &first);
-        consumer.record_remote_cache(task_id, &first);
-        consumer.record_remote_cache(task_id, &second);
+        consumer.record_unit_source(unit, &first);
+        consumer.record_unit_source(unit, &first);
+        consumer.record_unit_source(unit, &second);
         assert_eq!(
-            consumer.remote_cache_providers(&task_id),
+            consumer.unit_sources_of(&unit),
             vec![first.clone(), second.clone()]
         );
 
-        consumer.remove_remote_cache(&task_id, &first);
-        assert_eq!(
-            consumer.remote_cache_providers(&task_id),
-            vec![second.clone()]
-        );
+        consumer.forget_unit_source(&unit, &first);
+        assert_eq!(consumer.unit_sources_of(&unit), vec![second.clone()]);
 
-        consumer.remove_remote_cache(&task_id, &second);
-        assert!(consumer.remote_cache_providers(&task_id).is_empty());
+        consumer.forget_unit_source(&unit, &second);
+        assert!(consumer.unit_sources_of(&unit).is_empty());
     }
 
     #[test]
-    fn removing_or_expiring_provider_drops_remote_cache() {
+    fn removing_or_expiring_provider_drops_unit_sources() {
         let consumer = Consumer::new();
-        let task_id = Hash32([8; 32]);
+        let unit = UnitHash(Hash32([8; 32]));
         let provider = peer("provider");
         consumer.record_subscribed(provider.clone(), 1);
-        consumer.record_remote_cache(task_id, &provider);
+        consumer.record_unit_source(unit, &provider);
 
         consumer.remove_provider(&provider);
-        assert!(consumer.remote_cache_providers(&task_id).is_empty());
+        assert!(consumer.unit_sources_of(&unit).is_empty());
 
         let consumer = Consumer::new();
         let provider = peer("provider");
         consumer.record_pending(provider.clone());
-        consumer.record_remote_cache(task_id, &provider);
+        consumer.record_unit_source(unit, &provider);
         consumer.expire_providers(now_ms().saturating_add(61_000), 60_000);
-        assert!(consumer.remote_cache_providers(&task_id).is_empty());
+        assert!(consumer.unit_sources_of(&unit).is_empty());
     }
 
     #[test]

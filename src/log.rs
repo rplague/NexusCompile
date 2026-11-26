@@ -200,8 +200,8 @@ pub fn log_compile_failure(
     stdout: &[u8],
     stderr: &[u8],
     manifest: Option<&ActionManifest>,
-    bundle_hash: Option<&Hash32>,
-    bundle_size: Option<u64>,
+    plan_hash: Option<&Hash32>,
+    plan_size: Option<u64>,
     bundle_file_count: Option<usize>,
 ) {
     let out_dir = crate::util::args::value(args, "--out-dir").unwrap_or_default();
@@ -223,8 +223,8 @@ pub fn log_compile_failure(
         source,
         task,
         manifest,
-        bundle_hash,
-        bundle_size,
+        plan_hash,
+        plan_size,
         bundle_file_count,
     );
     log_externs(source, task, args, manifest);
@@ -287,8 +287,8 @@ fn log_bundle(
     source: &str,
     task: &str,
     manifest: Option<&ActionManifest>,
-    bundle_hash: Option<&Hash32>,
-    bundle_size: Option<u64>,
+    plan_hash: Option<&Hash32>,
+    plan_size: Option<u64>,
     bundle_file_count: Option<usize>,
 ) {
     let manifest_digest = manifest
@@ -298,15 +298,15 @@ fn log_bundle(
     let manifest_inputs = manifest
         .map(|manifest| manifest.inputs.len().to_string())
         .unwrap_or_else(|| "not_available".to_string());
-    let bundle_hash = bundle_hash
+    let plan_hash = plan_hash
         .map(crate::compile::hash::hex_hash)
         .unwrap_or_else(|| "not_available".to_string());
     LogStruct::new(
         LogLevel::Error,
         "编译包",
         format!(
-            "source={source} task={task} manifest_digest={manifest_digest} bundle_hash={bundle_hash} bundle_size={} bundle_files={} manifest_inputs={manifest_inputs}",
-            bundle_size
+            "source={source} task={task} manifest_digest={manifest_digest} plan_hash={plan_hash} plan_size={} bundle_files={} manifest_inputs={manifest_inputs}",
+            plan_size
                 .map(|value| value.to_string())
                 .unwrap_or_else(|| "not_available".to_string()),
             bundle_file_count
@@ -331,7 +331,10 @@ fn log_externs(source: &str, task: &str, args: &[String], manifest: Option<&Acti
                     .iter()
                     .find(|input| input.path == format!("extern/{name}"))
             })
-            .map(|input| crate::compile::hash::hex_hash(&input.hash))
+            .map(|input| match input.unit {
+                Some(unit) => format!("unit:{}", crate::compile::hash::hex_hash(&unit.0)),
+                None => format!("inline:size={}", input.size),
+            })
             .unwrap_or_else(|| "not_available".to_string());
         LogStruct::new(
             LogLevel::Error,

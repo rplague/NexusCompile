@@ -2,7 +2,6 @@
 
 use std::collections::HashMap;
 use std::env;
-use std::ffi::OsStr;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::os::unix::fs::PermissionsExt;
@@ -11,13 +10,13 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
-use nexuscompile::compile::bundle::{build_plan, encode_plan};
+use nexuscompile::compile::plan::{build_plan, encode_plan};
 use nexuscompile::compile::hash::hash_bytes;
 use nexuscompile::compile::manifest::collect_manifest;
 use nexuscompile::compile::{ReviewError, review_invocation};
-use nexuscompile::compile_protocol::{Hash32, OutputRef};
+use nexuscompile::compile_protocol::{ArtifactRef, Hash32, UnitHash};
 use nexuscompile::local_task_protocol::{
     LOCAL_TASK_PROTOCOL_VERSION, LocalTaskRequest, LocalTaskRequestBody, LocalTaskResponse,
     LocalTaskResponseBody, TASK_CHUNK_SIZE,
@@ -112,11 +111,12 @@ fn main() {
 pub fn run() -> ! {
     let invocation = Invocation::from_env();
     let incremental = invocation.env.get("CARGO_INCREMENTAL").map(String::as_str);
+    let mut unit = None;
     if let Err(error) = review_invocation(&invocation.args, incremental) {
         log_fallback(&invocation.args, &format!("unsupported: {}", error.message));
         debug_review(&error);
     } else {
-        match try_remote(&invocation) {
+        match try_remote(&invocation, &mut unit) {
             Ok(outcome) => replay(outcome),
             Err(error) => {
                 log_fallback(&invocation.args, &error.to_string());
@@ -124,7 +124,7 @@ pub fn run() -> ! {
             }
         }
     }
-    exec_rustc(&invocation.rustc, &invocation.args);
+    run_rustc(&invocation, unit);
 }
 
 /// Record why this invocation fell back to the real rustc.
@@ -139,7 +139,10 @@ fn log_fallback(args: &[String], reason: &str) {
     }
 }
 
-fn try_remote(invocation: &Invocation) -> Result<CompileOutcome, WrapperError> {
+fn try_remote(
+    invocation: &Invocation,
+    unit_out: &mut Option<UnitHash>,
+) -> Result<CompileOutcome, WrapperError> {
     let cwd = env::current_dir()?;
     let mut client = TaskSocketClient::connect(
         &paths::task_socket_path(),
@@ -153,17 +156,20 @@ fn try_remote(invocation: &Invocation) -> Result<CompileOutcome, WrapperError> {
         &invocation.env,
     )
     .map_err(|error| WrapperError::Manifest(error.to_string()))?;
-    let task_id = manifest
-        .digest()
-        .map_err(|error| WrapperError::Manifest(error.to_string()))?;
+    let unit = UnitHash(
+        manifest
+            .digest()
+            .map_err(|error| WrapperError::Manifest(error.to_string()))?,
+    );
+    *unit_out = Some(unit);
     let out_dir = args::value(&invocation.args, "--out-dir")
         .map(|value| resolve_path(&cwd, &value))
         .ok_or(WrapperError::MissingOutDir)?;
 
-    match client.probe(task_id)? {
-        LocalTaskResponseBody::Hit { outputs } => {
-            client.download_outputs(task_id, &outputs, &out_dir)?;
-            let _ = client.ack(task_id);
+    match client.lookup(unit)? {
+        LocalTaskResponseBody::Hit { artifacts } => {
+            client.download_outputs(unit, &artifacts, &out_dir)?;
+            let _ = client.ack(unit);
             Ok(CompileOutcome::success())
         }
         LocalTaskResponseBody::Miss => {
@@ -172,18 +178,18 @@ fn try_remote(invocation: &Invocation) -> Result<CompileOutcome, WrapperError> {
             let plan_bytes = encode_plan(&plan).map_err(WrapperError::Bundle)?;
             let plan_hash = hash_bytes(&plan_bytes);
             client.start(
-                task_id,
+                unit,
                 plan_hash,
                 plan_bytes.len() as u64,
                 manifest.toolchain_id.clone(),
                 manifest.target.clone(),
             )?;
-            client.upload_plan(task_id, &plan_bytes)?;
+            client.upload_plan(unit, &plan_bytes)?;
 
-            match client.ready(task_id)? {
-                LocalTaskResponseBody::Done { outputs } => {
-                    client.download_outputs(task_id, &outputs, &out_dir)?;
-                    let _ = client.ack(task_id);
+            match client.ready(unit)? {
+                LocalTaskResponseBody::Done { artifacts } => {
+                    client.download_outputs(unit, &artifacts, &out_dir)?;
+                    let _ = client.ack(unit);
                     Ok(CompileOutcome::success())
                 }
                 LocalTaskResponseBody::Failed {
@@ -292,47 +298,47 @@ impl<S: Read + Write> TaskSocketClient<S> {
         }
     }
 
-    fn probe(&mut self, task_id: Hash32) -> Result<LocalTaskResponseBody, WrapperError> {
-        self.request(LocalTaskRequestBody::Probe { task_id })
+    fn lookup(&mut self, unit: UnitHash) -> Result<LocalTaskResponseBody, WrapperError> {
+        self.request(LocalTaskRequestBody::UnitLookup { unit })
     }
 
     fn start(
         &mut self,
-        task_id: Hash32,
-        bundle_hash: Hash32,
-        bundle_len: u64,
+        unit: UnitHash,
+        plan_hash: Hash32,
+        plan_len: u64,
         toolchain_id: String,
         target: String,
     ) -> Result<(), WrapperError> {
         self.expect_ack(LocalTaskRequestBody::Start {
-            task_id,
-            bundle_hash,
-            bundle_len,
+            unit,
+            plan_hash,
+            plan_len,
             toolchain_id,
             target,
         })
     }
 
-    fn upload_plan(&mut self, task_id: Hash32, bundle: &[u8]) -> Result<(), WrapperError> {
+    fn upload_plan(&mut self, unit: UnitHash, plan: &[u8]) -> Result<(), WrapperError> {
         let mut offset = 0;
-        while offset < bundle.len() {
-            let end = (offset + TASK_CHUNK_SIZE).min(bundle.len());
+        while offset < plan.len() {
+            let end = (offset + TASK_CHUNK_SIZE).min(plan.len());
             self.expect_ack(LocalTaskRequestBody::Chunk {
-                task_id,
+                unit,
                 offset: offset as u64,
-                data: bundle[offset..end].to_vec(),
+                data: plan[offset..end].to_vec(),
             })?;
             offset = end;
         }
         Ok(())
     }
 
-    fn ready(&mut self, task_id: Hash32) -> Result<LocalTaskResponseBody, WrapperError> {
-        self.request(LocalTaskRequestBody::Ready { task_id })
+    fn ready(&mut self, unit: UnitHash) -> Result<LocalTaskResponseBody, WrapperError> {
+        self.request(LocalTaskRequestBody::Ready { unit })
     }
 
-    fn ack(&mut self, task_id: Hash32) -> Result<(), WrapperError> {
-        self.expect_ack(LocalTaskRequestBody::Ack { task_id })
+    fn ack(&mut self, unit: UnitHash) -> Result<(), WrapperError> {
+        self.expect_ack(LocalTaskRequestBody::Ack { unit })
     }
 
     fn expect_ack(&mut self, body: LocalTaskRequestBody) -> Result<(), WrapperError> {
@@ -346,32 +352,32 @@ impl<S: Read + Write> TaskSocketClient<S> {
 
     fn download_outputs(
         &mut self,
-        task_id: Hash32,
-        outputs: &[OutputRef],
+        unit: UnitHash,
+        artifacts: &[ArtifactRef],
         out_dir: &Path,
     ) -> Result<(), WrapperError> {
-        let mut stager = OutputStager::new(out_dir, task_id)?;
-        for output in outputs {
-            let data = self.download_output(task_id, output)?;
-            stager.stage(output, data)?;
+        let mut stager = ArtifactStager::new(out_dir, unit)?;
+        for artifact in artifacts {
+            let data = self.download_artifact(unit, artifact)?;
+            stager.stage(artifact, data)?;
         }
-        stager.commit()
+        stager.commit(unit)
     }
 
-    fn download_output(
+    fn download_artifact(
         &mut self,
-        task_id: Hash32,
-        output: &OutputRef,
+        unit: UnitHash,
+        artifact: &ArtifactRef,
     ) -> Result<Vec<u8>, WrapperError> {
-        let mut data = Vec::with_capacity(output.size.min(usize::MAX as u64) as usize);
+        let mut data = Vec::with_capacity(artifact.size.min(usize::MAX as u64) as usize);
         let mut offset = 0u64;
-        while offset < output.size {
-            let len = ((output.size - offset) as usize).min(TASK_CHUNK_SIZE);
-            match self.request(LocalTaskRequestBody::Output {
-                task_id,
-                hash: output.hash,
+        while offset < artifact.size {
+            let len = ((artifact.size - offset).min(TASK_CHUNK_SIZE as u64)) as u32;
+            match self.request(LocalTaskRequestBody::Artifact {
+                unit,
+                path: artifact.path.clone(),
                 offset,
-                len: len as u32,
+                len,
             })? {
                 LocalTaskResponseBody::Chunk {
                     data: chunk,
@@ -388,29 +394,29 @@ impl<S: Read + Write> TaskSocketClient<S> {
                 }
             }
         }
-        if data.len() as u64 != output.size {
-            return Err(WrapperError::Protocol("output size mismatch".into()));
+        if data.len() as u64 != artifact.size {
+            return Err(WrapperError::Protocol("artifact size mismatch".into()));
         }
-        if hash_bytes(&data) != output.hash {
+        if hash_bytes(&data) != artifact.checksum {
             return Err(WrapperError::HashMismatch);
         }
         Ok(data)
     }
 }
 
-struct OutputStager {
+struct ArtifactStager {
     out_dir: PathBuf,
     temp_dir: PathBuf,
-    files: Vec<(PathBuf, PathBuf, Hash32)>,
+    files: Vec<(PathBuf, PathBuf)>,
 }
 
-impl OutputStager {
-    fn new(out_dir: &Path, task_id: Hash32) -> Result<Self, WrapperError> {
+impl ArtifactStager {
+    fn new(out_dir: &Path, unit: UnitHash) -> Result<Self, WrapperError> {
         let counter = STAGING_COUNTER.fetch_add(1, Ordering::Relaxed);
         let temp_dir = out_dir.join(format!(
             ".nexuscompile-{}-{}-{counter}",
             std::process::id(),
-            task_id.0[0]
+            unit.0.0[0]
         ));
         fs::create_dir_all(&temp_dir)?;
         Ok(Self {
@@ -420,40 +426,40 @@ impl OutputStager {
         })
     }
 
-    fn stage(&mut self, output: &OutputRef, data: Vec<u8>) -> Result<(), WrapperError> {
-        let target = safe_join(&self.out_dir, &output.path)
-            .ok_or_else(|| WrapperError::UnsafePath(self.out_dir.join(&output.path)))?;
+    fn stage(&mut self, artifact: &ArtifactRef, data: Vec<u8>) -> Result<(), WrapperError> {
+        let target = safe_join(&self.out_dir, &artifact.path)
+            .ok_or_else(|| WrapperError::UnsafePath(self.out_dir.join(&artifact.path)))?;
         let staged = self.temp_dir.join(format!("{:04}", self.files.len()));
         fs::write(&staged, &data)?;
-        fs::set_permissions(&staged, fs::Permissions::from_mode(output.mode))?;
-        self.files.push((staged, target, output.hash));
+        fs::set_permissions(&staged, fs::Permissions::from_mode(artifact.mode))?;
+        self.files.push((staged, target));
         Ok(())
     }
 
-    fn commit(self) -> Result<(), WrapperError> {
-        for (staged, target, hash) in &self.files {
+    fn commit(self, unit: UnitHash) -> Result<(), WrapperError> {
+        for (staged, target) in &self.files {
             if let Some(parent) = target.parent() {
                 fs::create_dir_all(parent)?;
             }
             fs::rename(staged, target)?;
-            write_marker(target, *hash)?;
+            write_marker(target, unit)?;
         }
         Ok(())
     }
 }
 
-/// Record the content hash of a materialized artifact next to it.
-fn write_marker(target: &Path, hash: Hash32) -> Result<(), WrapperError> {
+/// Record the producing unit next to a materialized artifact.
+fn write_marker(target: &Path, unit: UnitHash) -> Result<(), WrapperError> {
     let sidecar = PathBuf::from(format!("{}.nexus", target.display()));
     let mut text = String::with_capacity(64);
-    for byte in hash.0 {
+    for byte in unit.0.0 {
         text.push_str(&format!("{byte:02x}"));
     }
     fs::write(sidecar, text)?;
     Ok(())
 }
 
-impl Drop for OutputStager {
+impl Drop for ArtifactStager {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.temp_dir);
     }
@@ -482,12 +488,184 @@ fn debug_review(error: &ReviewError) {
     }
 }
 
-fn exec_rustc(rustc: &OsStr, args: &[String]) -> ! {
-    use std::os::unix::process::CommandExt;
+/// Run rustc as a child, upload the artifacts it wrote, then exit with its
+/// status. Signals reach both processes through the shared process group.
+fn run_rustc(invocation: &Invocation, unit: Option<UnitHash>) -> ! {
+    let started = SystemTime::now();
+    let status = match Command::new(&invocation.rustc)
+        .args(&invocation.args)
+        .status()
+    {
+        Ok(status) => status,
+        Err(error) => {
+            eprintln!("nexus-rustc: failed to spawn rustc: {error}");
+            std::process::exit(127);
+        }
+    };
+    if status.success() {
+        upload_unit_artifacts(invocation, started, unit);
+    }
+    std::process::exit(status.code().unwrap_or(1));
+}
 
-    let error = Command::new(rustc).args(args).exec();
-    eprintln!("nexus-rustc: failed to exec rustc: {error}");
-    std::process::exit(127);
+struct UploadTarget {
+    out_dir: PathBuf,
+    prefix: String,
+}
+
+/// The artifacts of this invocation that can be inputs elsewhere.
+fn upload_target(args: &[String]) -> Option<UploadTarget> {
+    let crate_type = args::value(args, "--crate-type")?;
+    let recyclable = crate_type
+        .split(',')
+        .map(str::trim)
+        .any(|kind| matches!(kind, "lib" | "rlib" | "proc-macro"));
+    if !recyclable {
+        return None;
+    }
+    let name = args::value(args, "--crate-name")?;
+    let out_dir = PathBuf::from(args::value(args, "--out-dir")?);
+    let out_dir = if out_dir.is_absolute() {
+        out_dir
+    } else {
+        env::current_dir().unwrap_or_default().join(out_dir)
+    };
+    let prefix = match extra_filename(args) {
+        Some(suffix) => format!("lib{name}{suffix}"),
+        None => format!("lib{name}-"),
+    };
+    Some(UploadTarget { out_dir, prefix })
+}
+
+fn extra_filename(args: &[String]) -> Option<String> {
+    let mut index = 0;
+    while index < args.len() {
+        let value = if args[index] == "-C" {
+            index += 1;
+            args.get(index).map(String::as_str)
+        } else {
+            args[index].strip_prefix("-C")
+        };
+        if let Some(value) = value
+            && let Some(suffix) = value.strip_prefix("extra-filename=")
+        {
+            return Some(suffix.to_string());
+        }
+        index += 1;
+    }
+    None
+}
+
+/// Files this invocation wrote that are inputs of other units.
+fn harvest_artifacts(out_dir: &Path, prefix: &str, since: SystemTime) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(out_dir) else {
+        return Vec::new();
+    };
+    let mut files = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        if !name.starts_with(prefix) {
+            continue;
+        }
+        let Some(extension) = path.extension().and_then(|value| value.to_str()) else {
+            continue;
+        };
+        if !matches!(extension, "rlib" | "rmeta" | "so") {
+            continue;
+        }
+        let Ok(modified) = entry.metadata().and_then(|meta| meta.modified()) else {
+            continue;
+        };
+        if modified < since {
+            continue;
+        }
+        files.push(path);
+    }
+    files.sort();
+    files
+}
+
+/// Move this invocation's artifacts into the local cache, then mark them with
+/// the unit that produced them.
+fn upload_unit_artifacts(invocation: &Invocation, started: SystemTime, unit: Option<UnitHash>) {
+    let Some(target) = upload_target(&invocation.args) else {
+        return;
+    };
+    let files = harvest_artifacts(&target.out_dir, &target.prefix, started);
+    if files.is_empty() {
+        return;
+    }
+    let Ok(mut client) =
+        TaskSocketClient::connect(&paths::task_socket_path(), Duration::from_secs(30))
+    else {
+        return;
+    };
+    let Some(unit) = unit.or_else(|| current_unit(invocation)) else {
+        return;
+    };
+    for file in files {
+        let Ok(data) = fs::read(&file) else {
+            continue;
+        };
+        let Some(name) = file
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+        else {
+            continue;
+        };
+        let mode = fs::metadata(&file)
+            .map(|meta| meta.permissions().mode() & 0o777)
+            .unwrap_or(0o644);
+        if upload_artifact(&mut client, unit, &name, mode, &data).is_ok() {
+            let _ = write_marker(&file, unit);
+        }
+    }
+}
+
+/// Recompute this invocation's unit hash when the remote path did not get far
+/// enough to produce one.
+fn current_unit(invocation: &Invocation) -> Option<UnitHash> {
+    let cwd = env::current_dir().ok()?;
+    let manifest = collect_manifest(
+        &cwd,
+        Path::new(&invocation.rustc),
+        &invocation.args,
+        &invocation.env,
+    )
+    .ok()?;
+    manifest.digest().ok().map(UnitHash)
+}
+
+fn upload_artifact(
+    client: &mut TaskSocketClient<UnixStream>,
+    unit: UnitHash,
+    path: &str,
+    mode: u32,
+    data: &[u8],
+) -> Result<(), WrapperError> {
+    let mut offset = 0;
+    loop {
+        let end = (offset + TASK_CHUNK_SIZE).min(data.len());
+        let done = end == data.len();
+        client.request(LocalTaskRequestBody::UnitUpload {
+            unit,
+            path: path.to_string(),
+            offset: offset as u64,
+            done,
+            mode,
+            data: data[offset..end].to_vec(),
+        })?;
+        offset = end;
+        if done {
+            return Ok(());
+        }
+    }
 }
 
 #[cfg(test)]
@@ -526,28 +704,29 @@ mod tests {
         }
     }
 
-    fn output(path: &str, data: &[u8], mode: u32) -> OutputRef {
-        OutputRef {
+    fn output(path: &str, data: &[u8], mode: u32) -> ArtifactRef {
+        ArtifactRef {
             path: path.into(),
-            hash: hash_bytes(data),
             size: data.len() as u64,
             mode,
+            checksum: hash_bytes(data),
         }
     }
 
     fn serve_hit(
         mut server: UnixStream,
-        output: OutputRef,
+        output: ArtifactRef,
         data: Vec<u8>,
         expect_ack: bool,
     ) -> thread::JoinHandle<()> {
         thread::spawn(move || {
             let request: LocalTaskRequest = read_message(&mut server).unwrap();
-            assert!(matches!(request.body, LocalTaskRequestBody::Output { .. }));
+            assert!(matches!(request.body, LocalTaskRequestBody::Artifact { .. }));
             write_message(
                 &mut server,
                 &LocalTaskResponse::new(LocalTaskResponseBody::Chunk {
-                    hash: output.hash,
+                    unit: UnitHash(Hash32([1; 32])),
+                    path: output.path.clone(),
                     offset: 0,
                     data,
                 }),
@@ -576,9 +755,9 @@ mod tests {
 
         let mut client = TaskSocketClient { stream: client };
         client
-            .download_outputs(Hash32([1; 32]), &[output], &dir)
+            .download_outputs(UnitHash(Hash32([1; 32])), &[output], &dir)
             .unwrap();
-        client.ack(Hash32([1; 32])).unwrap();
+        client.ack(UnitHash(Hash32([1; 32]))).unwrap();
         server.join().unwrap();
 
         assert_eq!(fs::read(dir.join("libdemo.rlib")).unwrap(), data);
@@ -594,7 +773,7 @@ mod tests {
 
         let mut client = TaskSocketClient { stream: client };
         let error = client
-            .download_outputs(Hash32([2; 32]), &[output], &dir)
+            .download_outputs(UnitHash(Hash32([2; 32])), &[output], &dir)
             .unwrap_err();
         server.join().unwrap();
 
@@ -612,7 +791,7 @@ mod tests {
 
         let mut client = TaskSocketClient { stream: client };
         let error = client
-            .download_outputs(Hash32([3; 32]), &[output], &dir)
+            .download_outputs(UnitHash(Hash32([3; 32])), &[output], &dir)
             .unwrap_err();
         server.join().unwrap();
 
@@ -643,23 +822,23 @@ mod tests {
         let mut client = TaskSocketClient { stream: client };
         client
             .start(
-                Hash32([4; 32]),
+                UnitHash(Hash32([4; 32])),
                 Hash32([5; 32]),
                 3,
                 "toolchain".into(),
                 String::new(),
             )
             .unwrap();
-        client.upload_plan(Hash32([4; 32]), b"abc").unwrap();
+        client.upload_plan(UnitHash(Hash32([4; 32])), b"abc").unwrap();
         server.join().unwrap();
     }
 
     #[test]
-    fn task_client_probe_reports_protocol_error() {
+    fn task_client_lookup_reports_protocol_error() {
         let (client, mut server) = UnixStream::pair().unwrap();
         let server = thread::spawn(move || {
             let request: LocalTaskRequest = read_message(&mut server).unwrap();
-            assert!(matches!(request.body, LocalTaskRequestBody::Probe { .. }));
+            assert!(matches!(request.body, LocalTaskRequestBody::UnitLookup { .. }));
             write_message(
                 &mut server,
                 &LocalTaskResponse::error("unavailable", "offline"),
@@ -668,7 +847,7 @@ mod tests {
         });
 
         let mut client = TaskSocketClient { stream: client };
-        let error = client.probe(Hash32([7; 32])).unwrap_err();
+        let error = client.lookup(UnitHash(Hash32([7; 32]))).unwrap_err();
         server.join().unwrap();
         assert!(matches!(error, WrapperError::Protocol(_)));
     }
@@ -676,26 +855,27 @@ mod tests {
     #[test]
     fn staging_directories_are_unique() {
         let dir = TempDir::new("wrapper-stage");
-        let first = OutputStager::new(&dir, Hash32([6; 32])).unwrap();
-        let second = OutputStager::new(&dir, Hash32([6; 32])).unwrap();
+        let first = ArtifactStager::new(&dir, UnitHash(Hash32([6; 32]))).unwrap();
+        let second = ArtifactStager::new(&dir, UnitHash(Hash32([6; 32]))).unwrap();
         assert_ne!(first.temp_dir, second.temp_dir);
     }
 
     #[test]
-    fn committed_output_records_content_hash() {
+    fn committed_output_records_its_unit() {
         let dir = TempDir::new("wrapper-identity");
-        let mut stager = OutputStager::new(&dir, Hash32([7; 32])).unwrap();
-        let output = OutputRef {
+        let unit = UnitHash(Hash32([7; 32]));
+        let mut stager = ArtifactStager::new(&dir, unit).unwrap();
+        let output = ArtifactRef {
             path: "libdemo.rlib".into(),
-            hash: Hash32([1; 32]),
             size: 3,
             mode: 0o644,
+            checksum: Hash32([1; 32]),
         };
         stager.stage(&output, b"abc".to_vec()).unwrap();
-        stager.commit().unwrap();
+        stager.commit(unit).unwrap();
 
         let text = fs::read_to_string(dir.join("libdemo.rlib.nexus")).unwrap();
-        assert_eq!(text, "01".repeat(32));
+        assert_eq!(text, "07".repeat(32));
     }
 
     #[test]
@@ -713,6 +893,42 @@ mod tests {
         assert_eq!(pairs[0].1, PathBuf::from("/tmp/liba.rmeta"));
         assert_eq!(pairs[1].0, PathBuf::from("/tmp/libb.rmeta"));
         assert_eq!(pairs[1].1, PathBuf::from("/tmp/libb.rlib"));
+    }
+
+    #[test]
+    fn harvest_picks_matching_artifacts() {
+        let dir = TempDir::new("harvest_artifacts-match");
+        fs::write(dir.join("libdemo-abc.d"), "dep").unwrap();
+        fs::write(dir.join("libdemo-abc-old.rlib"), "old").unwrap();
+        thread::sleep(Duration::from_millis(20));
+        let since = SystemTime::now();
+        thread::sleep(Duration::from_millis(20));
+        fs::write(dir.join("libdemo-abc.rlib"), "rlib").unwrap();
+        fs::write(dir.join("libdemo-abc.rmeta"), "rmeta").unwrap();
+
+        let files = harvest_artifacts(&dir, "libdemo-abc", since);
+        let names: Vec<String> = files
+            .iter()
+            .filter_map(|path| path.file_name())
+            .map(|name| name.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["libdemo-abc.rlib", "libdemo-abc.rmeta"]);
+    }
+
+    #[test]
+    fn harvest_ignores_foreign_prefix() {
+        let dir = TempDir::new("harvest_artifacts-prefix");
+        let since = SystemTime::now();
+        thread::sleep(Duration::from_millis(20));
+        fs::write(dir.join("libother-abc.rlib"), "other").unwrap();
+        fs::write(dir.join("libdemo-abc.rlib"), "mine").unwrap();
+
+        let files = harvest_artifacts(&dir, "libdemo-abc", since);
+        assert_eq!(files.len(), 1);
+        assert_eq!(
+            files[0].file_name().unwrap().to_string_lossy(),
+            "libdemo-abc.rlib"
+        );
     }
 
     #[test]

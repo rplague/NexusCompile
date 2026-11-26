@@ -1,6 +1,6 @@
-pub mod bundle;
-pub mod cache;
-pub mod cas;
+pub mod plan;
+pub mod unit_cache;
+pub mod unit_store;
 pub mod executor;
 pub mod hash;
 pub mod manifest;
@@ -9,19 +9,19 @@ pub mod unitspec;
 use std::fmt;
 
 use crate::compile::manifest::ActionManifest;
-use crate::compile_protocol::{Hash32, OutputRef};
+use crate::compile_protocol::{ArtifactRef, Hash32, UnitHash};
 use crate::util::args;
 
 /// One completed or failed compile task.
 #[derive(Debug, Clone)]
 pub struct TaskResult {
-    pub action_digest: Hash32,
+    pub unit: UnitHash,
     pub exit_code: i32,
     pub cache_hit: bool,
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
     pub duration_ms: u64,
-    pub outputs: Vec<OutputRef>,
+    pub artifacts: Vec<ArtifactRef>,
 }
 
 /// A classified task failure suitable for protocol mapping.
@@ -82,8 +82,8 @@ pub struct ToolchainRequirement {
 /// Immutable task requirements used by local and remote placement.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TaskRequirements {
-    pub task_id: Hash32,
-    pub bundle_hash: Hash32,
+    pub unit: UnitHash,
+    pub plan_hash: Hash32,
     pub toolchain: ToolchainRequirement,
     pub slots: u32,
 }
@@ -177,7 +177,7 @@ pub fn review_invocation(
 /// Build the immutable requirements for a fully decoded task manifest.
 pub fn review_task(
     manifest: &ActionManifest,
-    bundle_hash: Hash32,
+    plan_hash: Hash32,
 ) -> Result<TaskRequirements, ReviewError> {
     review_invocation(
         &manifest.args,
@@ -190,10 +190,12 @@ pub fn review_task(
         ));
     }
     Ok(TaskRequirements {
-        task_id: manifest
-            .digest()
-            .map_err(|error| ReviewError::new("manifest_error", error.to_string()))?,
-        bundle_hash,
+        unit: UnitHash(
+            manifest
+                .digest()
+                .map_err(|error| ReviewError::new("manifest_error", error.to_string()))?,
+        ),
+        plan_hash,
         toolchain: ToolchainRequirement {
             id: manifest.toolchain_id.clone(),
             target: manifest.target.clone(),

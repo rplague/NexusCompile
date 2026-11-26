@@ -16,7 +16,7 @@ pub mod runtime;
 pub mod scheduler;
 pub mod service;
 pub mod state;
-pub mod task_blob;
+pub mod plan_store;
 pub mod toolchain;
 pub mod util;
 pub mod workspace;

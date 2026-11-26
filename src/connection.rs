@@ -654,7 +654,7 @@ mod tests {
         let context = crate::state::AppState::new(
             Arc::new(crate::pool::Provider::placeholder()),
             Arc::new(crate::pool::Consumer::new()),
-            Arc::new(crate::compile::cache::ResultCache::disabled(
+            Arc::new(crate::compile::unit_cache::UnitCache::disabled(
                 std::env::temp_dir(),
             )),
             Arc::new(crate::workspace::Workspace::new(std::env::temp_dir())),
