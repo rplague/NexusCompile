@@ -80,7 +80,7 @@ pub fn clear_if(handle: &ControlHandle, expected: &Arc<dyn ControlPlane>) {
 /// Discover providers for a service through the current node connection.
 pub async fn discover(handle: &ControlHandle, service: &str) -> Result<Vec<String>, BackendError> {
     let control = current(handle)
-        .ok_or_else(|| BackendError::new("not_connected", "NexusNet sidecar is not connected"))?;
+        .ok_or_else(|| BackendError::new("not_connected", "NexusNet backend is not connected"))?;
     control.discover_providers(service).await
 }
 
@@ -92,7 +92,7 @@ pub async fn send(
     request: AppRequest,
 ) -> Result<AppResponse, BackendError> {
     let control = current(handle)
-        .ok_or_else(|| BackendError::new("not_connected", "NexusNet sidecar is not connected"))?;
+        .ok_or_else(|| BackendError::new("not_connected", "NexusNet backend is not connected"))?;
 
     let mut payload = Vec::new();
     ciborium::ser::into_writer(&Envelope::new(request), &mut payload)

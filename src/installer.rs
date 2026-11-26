@@ -245,7 +245,7 @@ impl CargoConfigFile {
 
 /// Install the managed wrapper settings into a user's Cargo config.
 ///
-/// `socket` is stored as `NEXUSCOMPILE_SOCKET`; it is the base for the task
+/// `socket` is stored as `NEXUSCOMPILE_SOCKET`; it is the base for the unit
 /// socket, not the wrapper socket itself.
 ///
 /// # Errors

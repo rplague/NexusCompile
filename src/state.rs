@@ -19,7 +19,7 @@ pub struct AppState {
     pub workspace: Arc<Workspace>,
     pub config: ConfigHandle,
     pub control: ControlHandle,
-    pub task_queue: Arc<JobQueue>,
+    pub job_queue: Arc<JobQueue>,
 }
 
 impl AppState {
@@ -30,7 +30,7 @@ impl AppState {
         workspace: Arc<Workspace>,
         config: ConfigHandle,
         control: ControlHandle,
-        task_queue: Arc<JobQueue>,
+        job_queue: Arc<JobQueue>,
     ) -> Self {
         Self {
             provider,
@@ -39,7 +39,7 @@ impl AppState {
             workspace,
             config,
             control,
-            task_queue,
+            job_queue,
         }
     }
 

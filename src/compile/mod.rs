@@ -12,7 +12,7 @@ use crate::compile::manifest::ActionManifest;
 use crate::compile_protocol::{ArtifactRef, Hash32, UnitHash};
 use crate::util::args;
 
-/// One completed or failed compile task.
+/// One completed or failed unit job.
 #[derive(Debug, Clone)]
 pub struct JobResult {
     pub unit: UnitHash,
@@ -24,7 +24,7 @@ pub struct JobResult {
     pub artifacts: Vec<ArtifactRef>,
 }
 
-/// A classified task failure suitable for protocol mapping.
+/// A classified job failure suitable for protocol mapping.
 #[derive(Debug, Clone)]
 pub struct JobError {
     pub code: &'static str,
@@ -48,7 +48,7 @@ impl fmt::Display for JobError {
 
 impl std::error::Error for JobError {}
 
-/// Origin of a task execution, used for diagnostics.
+/// Origin of a job execution, used for diagnostics.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JobSource {
     Local,
@@ -72,14 +72,14 @@ pub struct ToolchainInfo {
     pub host: String,
 }
 
-/// Toolchain identity required by a task.
+/// Toolchain identity required by a unit job.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolchainRequirement {
     pub id: String,
     pub target: String,
 }
 
-/// Immutable task requirements used by local and remote placement.
+/// Immutable job requirements used by local and remote placement.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JobRequirements {
     pub unit: UnitHash,
@@ -88,7 +88,7 @@ pub struct JobRequirements {
     pub slots: u32,
 }
 
-/// Why a rustc invocation or task cannot be admitted.
+/// Why a rustc invocation or unit job cannot be admitted.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReviewError {
     pub code: &'static str,
@@ -104,7 +104,7 @@ impl ReviewError {
     }
 }
 
-/// Check whether this rustc invocation is supported by the task pipeline.
+/// Check whether this rustc invocation is supported by the job pipeline.
 pub fn review_invocation(
     args: &[String],
     cargo_incremental: Option<&str>,
@@ -174,8 +174,8 @@ pub fn review_invocation(
     Ok(())
 }
 
-/// Build the immutable requirements for a fully decoded task manifest.
-pub fn review_task(
+/// Build the immutable requirements for a fully decoded unit manifest.
+pub fn review_unit(
     manifest: &ActionManifest,
     plan_hash: Hash32,
 ) -> Result<JobRequirements, ReviewError> {

@@ -167,7 +167,7 @@ mod tests {
     use std::io::Cursor;
 
     #[test]
-    fn unit_upload_round_trip() {
+    fn artifact_put_round_trip() {
         let request = SocketRequest::new(SocketRequestBody::UnitUpload {
             unit: UnitHash(Hash32([3; 32])),
             path: "libdemo.rlib".into(),

@@ -1,4 +1,4 @@
-//! Shared FIFO task queue and the scheduler that assigns local or remote work.
+//! Shared FIFO job queue and the scheduler that assigns local or remote work.
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -13,7 +13,7 @@ use crate::compile::{JobError, JobResult};
 use crate::compile_protocol::{ErrorCode, LeaseId, UnitHash};
 use crate::remote::{Coordinator, LocalAdmission};
 
-/// Where a queued task came from.
+/// Where a queued job came from.
 pub enum JobOrigin {
     Local,
     Remote { unit: UnitHash, lease_id: LeaseId },
@@ -25,7 +25,7 @@ pub enum JobReply {
     Remote,
 }
 
-/// One task waiting in the shared FIFO queue.
+/// One job waiting in the shared FIFO queue.
 pub struct QueuedJob {
     pub job: UnitJob,
     pub origin: JobOrigin,
@@ -33,7 +33,7 @@ pub struct QueuedJob {
     pub rustc: Option<String>,
 }
 
-/// One ordered queue shared by local and remote task ingress.
+/// One ordered queue shared by local and remote job ingress.
 pub struct JobQueue {
     jobs: Mutex<VecDeque<QueuedJob>>,
     notify: Notify,
@@ -53,8 +53,8 @@ impl JobQueue {
         Self::default()
     }
 
-    pub fn push_back(&self, task: QueuedJob) {
-        self.lock().push_back(task);
+    pub fn push_back(&self, job: QueuedJob) {
+        self.lock().push_back(job);
         self.notify.notify_one();
     }
 
@@ -71,13 +71,13 @@ impl JobQueue {
     }
 
     pub fn contains(&self, unit: UnitHash, lease_id: LeaseId) -> bool {
-        self.lock().iter().any(|task| {
+        self.lock().iter().any(|job| {
             matches!(
-                &task.origin,
+                &job.origin,
                 JobOrigin::Remote {
-                    unit: queued_task,
+                    unit: queued_unit,
                     lease_id: queued_lease,
-                } if *queued_task == unit && *queued_lease == lease_id
+                } if *queued_unit == unit && *queued_lease == lease_id
             )
         })
     }
@@ -95,7 +95,7 @@ impl JobQueue {
     }
 }
 
-/// Single scheduler loop for the shared task queue.
+/// Single scheduler loop for the shared job queue.
 pub struct JobScheduler {
     queue: Arc<JobQueue>,
     coordinator: Arc<Coordinator>,
@@ -110,8 +110,8 @@ impl JobScheduler {
         let mut jobs = JoinSet::new();
 
         loop {
-            if let Some(task) = self.queue.pop_front() {
-                if !self.clone().dispatch(task, &mut jobs) {
+            if let Some(job) = self.queue.pop_front() {
+                if !self.clone().dispatch(job, &mut jobs) {
                     // 本地和远端都没有空闲：任务已放回队尾，等 100ms 再进循环。
                     sleep(Duration::from_millis(100)).await;
                 }
@@ -129,24 +129,24 @@ impl JobScheduler {
             }
         }
 
-        while let Some(task) = self.queue.pop_front() {
-            self.fail_queued_on_shutdown(task);
+        while let Some(job) = self.queue.pop_front() {
+            self.fail_queued_on_shutdown(job);
         }
         jobs.shutdown().await;
     }
 
     /// 返回 `true` 表示已派出或已给出最终答复；`false` 表示已放回队列。
-    fn dispatch(self: Arc<Self>, task: QueuedJob, jobs: &mut JoinSet<()>) -> bool {
-        if matches!(&task.origin, JobOrigin::Local) {
-            self.dispatch_local(task, jobs)
+    fn dispatch(self: Arc<Self>, job: QueuedJob, jobs: &mut JoinSet<()>) -> bool {
+        if matches!(&job.origin, JobOrigin::Local) {
+            self.dispatch_local(job, jobs)
         } else {
-            self.dispatch_remote(task, jobs);
+            self.dispatch_remote(job, jobs);
             true
         }
     }
 
-    fn dispatch_local(self: Arc<Self>, task: QueuedJob, jobs: &mut JoinSet<()>) -> bool {
-        let QueuedJob { job, reply, .. } = task;
+    fn dispatch_local(self: Arc<Self>, queued: QueuedJob, jobs: &mut JoinSet<()>) -> bool {
+        let QueuedJob { job, reply, .. } = queued;
         let JobReply::Local(reply) = reply else {
             return true;
         };
@@ -203,13 +203,13 @@ impl JobScheduler {
         true
     }
 
-    fn dispatch_remote(self: Arc<Self>, task: QueuedJob, jobs: &mut JoinSet<()>) {
+    fn dispatch_remote(self: Arc<Self>, queued: QueuedJob, jobs: &mut JoinSet<()>) {
         let QueuedJob {
             job,
             origin: JobOrigin::Remote { unit, lease_id },
             rustc,
             ..
-        } = task
+        } = queued
         else {
             return;
         };
@@ -218,7 +218,7 @@ impl JobScheduler {
             self.coordinator.fail_queued_unit(
                 unit,
                 ErrorCode::InvalidState,
-                "remote task is not queued",
+                "remote unit is not queued",
             );
             return;
         }
@@ -252,11 +252,11 @@ impl JobScheduler {
         });
     }
 
-    fn fail_queued_on_shutdown(&self, task: QueuedJob) {
-        match task.origin {
+    fn fail_queued_on_shutdown(&self, job: QueuedJob) {
+        match job.origin {
             JobOrigin::Local => {
-                if let JobReply::Local(reply) = task.reply {
-                    let _ = reply.send(Err(JobError::new("shutdown", "task scheduler stopped")));
+                if let JobReply::Local(reply) = job.reply {
+                    let _ = reply.send(Err(JobError::new("shutdown", "job scheduler stopped")));
                 }
             }
             JobOrigin::Remote { unit, .. } => {

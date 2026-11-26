@@ -289,10 +289,10 @@ impl Provider {
     pub fn unit_ready(&self, unit: UnitHash, lease_id: LeaseId) -> AppResponse {
         let mut inner = self.write();
         let Some(entry) = inner.units.get_mut(&unit) else {
-            return AppResponse::error(ErrorCode::NotFound, "unknown task");
+            return AppResponse::error(ErrorCode::NotFound, "unknown unit");
         };
         if entry.lease_id != lease_id {
-            return AppResponse::error(ErrorCode::NotFound, "lease does not match task");
+            return AppResponse::error(ErrorCode::NotFound, "lease does not match unit");
         }
 
         match entry.state {
@@ -301,7 +301,7 @@ impl Provider {
                 AppResponse::Ack
             }
             UnitState::Running => AppResponse::Ack,
-            _ => AppResponse::error(ErrorCode::InvalidState, "task is not queued"),
+            _ => AppResponse::error(ErrorCode::InvalidState, "unit is not queued"),
         }
     }
 
@@ -315,13 +315,13 @@ impl Provider {
         inner.leases.retain(|_, lease| lease.unit != unit);
     }
 
-    /// Create a lease for a result served from cache, independent of a task.
+    /// Create a lease for a result served from cache, independent of a unit job.
     pub fn create_lease(&self, unit: UnitHash) -> LeaseId {
         let mut inner = self.write();
         new_lease(&mut inner, unit)
     }
 
-    /// Drop expired leases. A finished task is removed once no lease remains.
+    /// Drop expired leases. A finished unit is removed once no lease remains.
     pub fn expire_leases(&self, now: u64) {
         let mut inner = self.write();
         let expired: Vec<LeaseId> = inner
@@ -357,14 +357,14 @@ impl Provider {
             Some(entry) => AppResponse::TaskStatus {
                 state: entry.state.clone(),
             },
-            None => AppResponse::error(ErrorCode::NotFound, "unknown task"),
+            None => AppResponse::error(ErrorCode::NotFound, "unknown unit"),
         }
     }
 
     pub fn cancel(&self, unit: UnitHash) -> AppResponse {
         let mut inner = self.write();
         let Some(entry) = inner.units.get_mut(&unit) else {
-            return AppResponse::error(ErrorCode::NotFound, "unknown task");
+            return AppResponse::error(ErrorCode::NotFound, "unknown unit");
         };
 
         if matches!(entry.state, UnitState::Queued | UnitState::Running) {
@@ -392,7 +392,7 @@ impl Provider {
     pub fn complete_unit(&self, unit: UnitHash, artifacts: Vec<ArtifactRef>) -> AppResponse {
         let mut inner = self.write();
         let Some(entry) = inner.units.get_mut(&unit) else {
-            return AppResponse::error(ErrorCode::NotFound, "unknown task");
+            return AppResponse::error(ErrorCode::NotFound, "unknown unit");
         };
 
         match entry.state {
@@ -400,7 +400,7 @@ impl Provider {
                 entry.state = UnitState::Done { artifacts };
                 AppResponse::Ack
             }
-            _ => AppResponse::error(ErrorCode::InvalidState, "task is not running"),
+            _ => AppResponse::error(ErrorCode::InvalidState, "unit is not running"),
         }
     }
 
@@ -423,7 +423,7 @@ impl Provider {
     ) -> AppResponse {
         let mut inner = self.write();
         let Some(entry) = inner.units.get_mut(&unit) else {
-            return AppResponse::error(ErrorCode::NotFound, "unknown task");
+            return AppResponse::error(ErrorCode::NotFound, "unknown unit");
         };
 
         match entry.state {
@@ -437,7 +437,7 @@ impl Provider {
                 inner.leases.retain(|_, lease| lease.unit != unit);
                 AppResponse::Ack
             }
-            _ => AppResponse::error(ErrorCode::InvalidState, "task is not running"),
+            _ => AppResponse::error(ErrorCode::InvalidState, "unit is not running"),
         }
     }
 
@@ -472,7 +472,7 @@ fn new_lease(inner: &mut Inner, unit: UnitHash) -> LeaseId {
     lease_id
 }
 
-pub fn spawn_task(
+pub fn spawn_unit_job(
     provider: Arc<Provider>,
     cache: Arc<UnitCache>,
     workspace: Arc<Workspace>,
@@ -480,11 +480,11 @@ pub fn spawn_task(
     rustc: String,
 ) -> tokio::task::JoinHandle<()> {
     tokio::task::spawn_blocking(move || {
-        run_task_blocking(provider, cache, workspace, job, rustc);
+        run_job_blocking(provider, cache, workspace, job, rustc);
     })
 }
 
-fn run_task_blocking(
+fn run_job_blocking(
     provider: Arc<Provider>,
     cache: Arc<UnitCache>,
     workspace: Arc<Workspace>,
@@ -560,7 +560,7 @@ mod tests {
         PeerId::new(value)
     }
 
-    fn task(value: u8) -> UnitHash {
+    fn unit_hash(value: u8) -> UnitHash {
         UnitHash(Hash32([value; 32]))
     }
 
@@ -623,7 +623,7 @@ mod tests {
     #[test]
     fn reserve_slots_and_idempotency() {
         let provider = Provider::new(peer("local"), 1);
-        let id = task(1);
+        let id = unit_hash(1);
 
         assert!(matches!(
             provider.reserve(peer("consumer"), id, 1, manifest(2), String::new(), String::new()),
@@ -634,7 +634,7 @@ mod tests {
             AppResponse::Granted { .. }
         ));
         assert!(matches!(
-            provider.reserve(peer("consumer"), task(2), 2, manifest(3), String::new(), String::new()),
+            provider.reserve(peer("consumer"), unit_hash(2), 2, manifest(3), String::new(), String::new()),
             AppResponse::Rejected {
                 code: ErrorCode::BadRequest,
                 ..
@@ -647,7 +647,7 @@ mod tests {
 
         provider.set_capacity(1, 0);
         assert_eq!(
-            provider.reserve(peer("consumer"), task(3), 1, manifest(4), String::new(), String::new()),
+            provider.reserve(peer("consumer"), unit_hash(3), 1, manifest(4), String::new(), String::new()),
             AppResponse::Busy {
                 retry_after_ms: 1_000
             }
@@ -657,15 +657,15 @@ mod tests {
         provider.set_capacity(1, 1);
         assert_eq!(provider.free_slots(), 1);
         assert!(matches!(
-            provider.reserve(peer("consumer"), task(2), 1, manifest(3), String::new(), String::new()),
+            provider.reserve(peer("consumer"), unit_hash(2), 1, manifest(3), String::new(), String::new()),
             AppResponse::Granted { .. }
         ));
     }
 
     #[test]
-    fn task_lifecycle_cancel_fail_and_unknown() {
+    fn unit_lifecycle_cancel_fail_and_unknown() {
         let provider = Provider::new(peer("local"), 1);
-        let id = task(1);
+        let id = unit_hash(1);
 
         let lease = match provider.reserve(peer("consumer"), id, 1, manifest(2), String::new(), String::new()) {
             AppResponse::Granted { lease_id, .. } => lease_id,
@@ -704,7 +704,7 @@ mod tests {
         ));
         provider.discard_unit(id);
 
-        let cancelled = task(3);
+        let cancelled = unit_hash(3);
         assert!(matches!(
             provider.reserve(peer("consumer"), cancelled, 1, manifest(4), String::new(), String::new()),
             AppResponse::Granted { .. }
@@ -717,7 +717,7 @@ mod tests {
             }
         );
 
-        let failed = task(5);
+        let failed = unit_hash(5);
         assert!(matches!(
             provider.reserve(peer("consumer"), failed, 1, manifest(6), String::new(), String::new()),
             AppResponse::Granted { .. }
@@ -728,7 +728,7 @@ mod tests {
         );
 
         assert!(matches!(
-            provider.status(task(7)),
+            provider.status(unit_hash(7)),
             AppResponse::Error {
                 code: ErrorCode::NotFound,
                 ..
@@ -737,9 +737,9 @@ mod tests {
     }
 
     #[test]
-    fn done_task_is_dropped_on_new_reservation() {
+    fn done_unit_is_dropped_on_new_reservation() {
         let provider = Provider::new(peer("local"), 1);
-        let id = task(1);
+        let id = unit_hash(1);
         let lease_one = match provider.reserve(peer("a"), id, 1, manifest(2), String::new(), String::new()) {
             AppResponse::Granted { lease_id, .. } => lease_id,
             other => panic!("expected granted, got {other:?}"),
@@ -770,7 +770,7 @@ mod tests {
     #[test]
     fn expired_queued_reservation_releases_capacity() {
         let provider = Provider::new(peer("local"), 1);
-        let id = task(1);
+        let id = unit_hash(1);
         let _lease = provider.reserve(peer("consumer"), id, 1, manifest(2), String::new(), String::new());
         assert_eq!(provider.available_slots(), 0);
 
@@ -783,7 +783,7 @@ mod tests {
     #[test]
     fn expired_lease_is_dropped() {
         let provider = Provider::new(peer("local"), 1);
-        let id = task(1);
+        let id = unit_hash(1);
         let lease = provider.create_lease(id);
         provider.expire_leases(now_ms().saturating_add(LEASE_TTL_MS + 1));
         assert_eq!(provider.lease_count_for(id), 0);

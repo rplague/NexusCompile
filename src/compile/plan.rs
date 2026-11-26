@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use crate::compile::hash::{hash_file, hex_hash};
 use crate::compile::manifest::ActionManifest;
 use crate::compile::unit_cache::UnitCache;
-use crate::compile::{JobError, JobRequirements, ToolchainRequirement, review_task};
+use crate::compile::{JobError, JobRequirements, ToolchainRequirement, review_unit};
 use crate::compile_protocol::{Hash32, UnitHash};
 use crate::log::{LogLevel, LogStruct};
 use crate::util::args;
@@ -227,7 +227,7 @@ pub struct RustcInvocation {
     pub out_dir: PathBuf,
 }
 
-/// A task that has been accepted into the queue but not yet decoded.
+/// A unit job accepted into the queue but not yet decoded.
 #[derive(Debug)]
 pub struct UnitJob {
     pub unit: UnitHash,
@@ -238,7 +238,7 @@ pub struct UnitJob {
     pub requirements: JobRequirements,
 }
 
-/// A decoded task, materialized into its work directory.
+/// A decoded unit plan, materialized into its work directory.
 #[derive(Debug)]
 pub struct PreparedJob {
     pub manifest: ActionManifest,
@@ -310,7 +310,7 @@ impl UnitJob {
         if UnitHash(digest) != self.unit {
             return Err(JobError::new("manifest_error", "manifest digest mismatch"));
         }
-        review_task(&plan.manifest, self.plan_hash)
+        review_unit(&plan.manifest, self.plan_hash)
             .map_err(|error| JobError::new(error.code, error.message))?;
 
         let work_out = self.work_dir.join("out");
@@ -723,7 +723,7 @@ mod tests {
     }
 
     #[test]
-    fn prepare_task_and_substitute() {
+    fn prepare_invocation_and_substitute() {
         let root = TempDir::new("plan");
         let work = root.join("work");
         fs::create_dir_all(work.join("pkg/src")).unwrap();
@@ -754,15 +754,15 @@ mod tests {
     }
 
     #[test]
-    fn task_job_prepare_rejects_unsupported_invocation() {
-        let root = TempDir::new("task-job-unsupported");
-        let mut task = plan(PLAN_SCHEMA, "pkg/src/lib.rs");
-        task.manifest.args[3] = "bin".into();
+    fn unit_job_prepare_rejects_unsupported_invocation() {
+        let root = TempDir::new("unit-job-unsupported");
+        let mut unit_plan = plan(PLAN_SCHEMA, "pkg/src/lib.rs");
+        unit_plan.manifest.args[3] = "bin".into();
         let mut bytes = Vec::new();
-        ciborium::ser::into_writer(&task, &mut bytes).unwrap();
-        let plan_path = root.join("bundle");
+        ciborium::ser::into_writer(&unit_plan, &mut bytes).unwrap();
+        let plan_path = root.join("plan");
         fs::write(&plan_path, &bytes).unwrap();
-        let unit = UnitHash(task.manifest.digest().unwrap());
+        let unit = UnitHash(unit_plan.manifest.digest().unwrap());
         let hash = crate::compile::hash::hash_bytes(&bytes);
         let work = root.join("work");
         let cache = cache_for(&root);
@@ -783,12 +783,12 @@ mod tests {
     }
 
     #[test]
-    fn task_job_defers_materialization_until_prepare() {
-        let root = TempDir::new("task-job-defer");
+    fn unit_job_defers_materialization_until_prepare() {
+        let root = TempDir::new("unit-job-defer");
         let plan = plan(PLAN_SCHEMA, "pkg/src/lib.rs");
         let mut bytes = Vec::new();
         ciborium::ser::into_writer(&plan, &mut bytes).unwrap();
-        let plan_path = root.join("bundle");
+        let plan_path = root.join("plan");
         fs::write(&plan_path, &bytes).unwrap();
         let unit = UnitHash(plan.manifest.digest().unwrap());
         let hash = crate::compile::hash::hash_bytes(&bytes);
@@ -813,12 +813,12 @@ mod tests {
     }
 
     #[test]
-    fn task_job_validates_bundle_identity() {
-        let root = TempDir::new("task-job");
+    fn unit_job_validates_plan_identity() {
+        let root = TempDir::new("unit-job");
         let plan = plan(PLAN_SCHEMA, "pkg/src/lib.rs");
         let mut bytes = Vec::new();
         ciborium::ser::into_writer(&plan, &mut bytes).unwrap();
-        let plan_path = root.join("bundle");
+        let plan_path = root.join("plan");
         fs::write(&plan_path, &bytes).unwrap();
         let unit = UnitHash(plan.manifest.digest().unwrap());
         let hash = crate::compile::hash::hash_bytes(&bytes);

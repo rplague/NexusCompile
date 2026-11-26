@@ -244,7 +244,7 @@ mod local_remote {
             unit,
             plan_hash,
             plan_len,
-            root.join("task"),
+            root.join("unit"),
             manifest.toolchain_id.clone(),
             manifest.target.clone(),
         )
@@ -415,7 +415,7 @@ mod local_remote {
     }
 
     #[tokio::test]
-    async fn remote_unit_is_imported() {
+    async fn remote_unit_is_fetched() {
         let (_root, cache_dir, job) = project("remote");
         let cache = Arc::new(UnitCache::open(&cache_dir, 32 * 1024 * 1024).unwrap());
         let workspace = Arc::new(Workspace::new(&cache_dir));
@@ -508,7 +508,7 @@ mod local_remote {
                 .await
                 .expect("scheduler stalled")
                 .expect("scheduler dropped the reply");
-            assert!(result.is_ok(), "task must not be rejected: {result:?}");
+            assert!(result.is_ok(), "unit must not be rejected: {result:?}");
         }
 
         let _ = shutdown_tx.send(true);
@@ -552,7 +552,7 @@ mod local_remote {
             .expect("reply dropped");
         assert!(
             result.is_ok(),
-            "task should run after capacity returns: {result:?}"
+            "unit should run after capacity returns: {result:?}"
         );
 
         let _ = shutdown_tx.send(true);

@@ -1,4 +1,4 @@
-//! `nexus-rustc` wrapper: local task socket client and rustc fallback.
+//! `nexus-rustc` wrapper: unit socket client and rustc fallback.
 
 use std::collections::HashMap;
 use std::env;
@@ -37,7 +37,7 @@ pub enum WrapperError {
     MissingOutDir,
     Io(io::Error),
     Protocol(String),
-    Bundle(String),
+    Plan(String),
     UnsafePath(PathBuf),
     HashMismatch,
 }
@@ -49,7 +49,7 @@ impl std::fmt::Display for WrapperError {
             Self::MissingOutDir => f.write_str("missing --out-dir"),
             Self::Io(error) => write!(f, "io: {error}"),
             Self::Protocol(message) => write!(f, "protocol: {message}"),
-            Self::Bundle(message) => write!(f, "bundle: {message}"),
+            Self::Plan(message) => write!(f, "plan: {message}"),
             Self::UnsafePath(path) => write!(f, "unsafe output path: {}", path.display()),
             Self::HashMismatch => f.write_str("output hash mismatch"),
         }
@@ -95,7 +95,7 @@ impl Invocation {
             .map(|arg| arg.to_string_lossy().into_owned())
             .collect();
         let mut env: HashMap<String, String> = env::vars().collect();
-        // Cargo's jobserver fds are not inherited by the sidecar. The digest
+        // Cargo's jobserver fds are not inherited by the backend. The digest
         // ignores CARGO_MAKEFLAGS, and the fallback path keeps the real
         // process environment unchanged.
         env.remove("CARGO_MAKEFLAGS");
@@ -174,8 +174,8 @@ fn try_remote(
         }
         SocketResponseBody::Miss => {
             let plan = build_plan(&cwd, &invocation.args, &invocation.env, &manifest)
-                .map_err(WrapperError::Bundle)?;
-            let plan_bytes = encode_plan(&plan).map_err(WrapperError::Bundle)?;
+                .map_err(WrapperError::Plan)?;
+            let plan_bytes = encode_plan(&plan).map_err(WrapperError::Plan)?;
             let plan_hash = hash_bytes(&plan_bytes);
             client.start(
                 unit,
@@ -245,7 +245,7 @@ fn extern_sibling_pairs(cwd: &Path, args: &[String]) -> Vec<(PathBuf, PathBuf)> 
 }
 
 /// Give a dependency a short grace period to finish writing its sibling
-/// artifact, so a task is never uploaded with half of a crate's outputs.
+/// artifact, so a unit is never uploaded with half of a crate's outputs.
 fn wait_for_extern_siblings(cwd: &Path, args: &[String]) {
     let pending: Vec<PathBuf> = extern_sibling_pairs(cwd, args)
         .into_iter()
@@ -450,12 +450,12 @@ impl ArtifactStager {
 
 /// Record the producing unit next to a materialized artifact.
 fn write_marker(target: &Path, unit: UnitHash) -> Result<(), WrapperError> {
-    let sidecar = PathBuf::from(format!("{}.nexus", target.display()));
+    let marker_path = PathBuf::from(format!("{}.nexus", target.display()));
     let mut text = String::with_capacity(64);
     for byte in unit.0.0 {
         text.push_str(&format!("{byte:02x}"));
     }
-    fs::write(sidecar, text)?;
+    fs::write(marker_path, text)?;
     Ok(())
 }
 
@@ -746,7 +746,7 @@ mod tests {
     }
 
     #[test]
-    fn task_client_downloads_and_commits_output() {
+    fn unit_client_fetches_and_commits_artifacts() {
         let dir = TempDir::new("wrapper-hit");
         let data = b"rlib bytes".to_vec();
         let output = output("libdemo.rlib", &data, 0o644);
@@ -764,7 +764,7 @@ mod tests {
     }
 
     #[test]
-    fn task_client_rejects_unsafe_path_without_partial_commit() {
+    fn unit_client_rejects_unsafe_path_without_partial_commit() {
         let dir = TempDir::new("wrapper-unsafe");
         let data = b"rlib bytes".to_vec();
         let output = output("../escape", &data, 0o644);
@@ -782,7 +782,7 @@ mod tests {
     }
 
     #[test]
-    fn task_client_rejects_hash_mismatch() {
+    fn unit_client_rejects_checksum_mismatch() {
         let dir = TempDir::new("wrapper-hash");
         let data = b"rlib bytes".to_vec();
         let output = output("libdemo.rlib", &data, 0o644);
@@ -799,7 +799,7 @@ mod tests {
     }
 
     #[test]
-    fn task_client_upload_sends_start_and_chunks() {
+    fn unit_client_put_plan_sends_start_and_chunks() {
         let (client, mut server) = UnixStream::pair().unwrap();
         let server = thread::spawn(move || {
             let request: SocketRequest = read_message(&mut server).unwrap();
@@ -834,7 +834,7 @@ mod tests {
     }
 
     #[test]
-    fn task_client_lookup_reports_protocol_error() {
+    fn unit_client_lookup_reports_protocol_error() {
         let (client, mut server) = UnixStream::pair().unwrap();
         let server = thread::spawn(move || {
             let request: SocketRequest = read_message(&mut server).unwrap();

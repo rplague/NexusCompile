@@ -1,4 +1,4 @@
-//! Inbound sidecar service dispatch (protocol v2 business entry point).
+//! Inbound backend service dispatch.
 
 use std::fs;
 use std::future::Future;
@@ -39,7 +39,7 @@ pub trait Dispatch: Clone + Send + Sync + 'static {
     fn on_disconnected(&self, _control: &Arc<dyn ControlPlane>) {}
 }
 
-/// Handle one inbound sidecar service request.
+/// Handle one inbound backend service request.
 pub async fn handle_service_request(
     service: &str,
     payload: &[u8],
@@ -56,7 +56,7 @@ pub async fn handle_service_request(
     let payload = payload.to_vec();
     tokio::task::spawn_blocking(move || handle_app_payload(&payload, &app))
         .await
-        .map_err(|error| BackendError::new("internal", format!("service task failed: {error}")))?
+        .map_err(|error| BackendError::new("internal", format!("service job failed: {error}")))?
 }
 
 /// Decode, dispatch, and encode one application request.
@@ -108,30 +108,30 @@ fn dispatch(request: AppRequest, app: &AppState) -> AppResponse {
                 log_unit_error(
                     "remote-provider",
                     &hex_hash(&unit.0),
-                    "task_ready_unknown",
-                    "unknown task",
+                    "unit_ready_unknown",
+                    "unknown unit",
                 );
-                return AppResponse::error(ErrorCode::NotFound, "unknown task");
+                return AppResponse::error(ErrorCode::NotFound, "unknown unit");
             };
             if entry.lease_id != lease_id {
                 log_unit_error(
                     "remote-provider",
                     &hex_hash(&unit.0),
-                    "task_ready_lease_mismatch",
-                    "lease does not match task",
+                    "unit_ready_lease_mismatch",
+                    "lease does not match unit",
                 );
-                return AppResponse::error(ErrorCode::NotFound, "lease does not match task");
+                return AppResponse::error(ErrorCode::NotFound, "lease does not match unit");
             }
             if !matches!(entry.state, UnitState::Queued) {
                 log_unit_error(
                     "remote-provider",
                     &hex_hash(&unit.0),
-                    "task_ready_state",
-                    "task is not queued",
+                    "unit_ready_state",
+                    "unit is not queued",
                 );
-                return AppResponse::error(ErrorCode::InvalidState, "task is not queued");
+                return AppResponse::error(ErrorCode::InvalidState, "unit is not queued");
             }
-            if app.task_queue.contains(unit, lease_id) {
+            if app.job_queue.contains(unit, lease_id) {
                 return AppResponse::Ack;
             }
             let plan_store = PlanStore::new(&app.workspace);
@@ -139,7 +139,7 @@ fn dispatch(request: AppRequest, app: &AppState) -> AppResponse {
             let plan_len = match fs::metadata(&plan_path) {
                 Ok(metadata) => metadata.len(),
                 Err(error) => {
-                    return reject_task(
+                    return reject_unit(
                         app,
                         unit,
                         ErrorCode::Internal,
@@ -158,14 +158,14 @@ fn dispatch(request: AppRequest, app: &AppState) -> AppResponse {
             ) {
                 Ok(job) => job,
                 Err(error) => {
-                    return reject_task(app, unit, ErrorCode::Rejected, error.message);
+                    return reject_unit(app, unit, ErrorCode::Rejected, error.message);
                 }
             };
             let config = app.config_snapshot();
             let resolved = match resolve_toolchain(&config, &job.requirements.toolchain) {
                 Ok(resolved) => resolved,
                 Err(error) => {
-                    return reject_task(
+                    return reject_unit(
                         app,
                         unit,
                         ErrorCode::Rejected,
@@ -174,7 +174,7 @@ fn dispatch(request: AppRequest, app: &AppState) -> AppResponse {
                 }
             };
 
-            app.task_queue.push_back(QueuedJob {
+            app.job_queue.push_back(QueuedJob {
                 job,
                 origin: JobOrigin::Remote { unit, lease_id },
                 reply: JobReply::Remote,
@@ -216,9 +216,9 @@ fn dispatch(request: AppRequest, app: &AppState) -> AppResponse {
                     "remote-provider",
                     &hex_hash(&unit.0),
                     "plan_put_unknown",
-                    "unknown task",
+                    "unknown unit",
                 );
-                return AppResponse::error(ErrorCode::NotFound, "unknown task");
+                return AppResponse::error(ErrorCode::NotFound, "unknown unit");
             };
             if entry.plan_hash != plan_hash {
                 log_unit_error(
@@ -275,7 +275,7 @@ impl Dispatch for AppState {
     }
 }
 
-fn reject_task(
+fn reject_unit(
     app: &AppState,
     unit: crate::compile_protocol::UnitHash,
     code: ErrorCode,
@@ -284,7 +284,7 @@ fn reject_task(
     log_unit_error(
         "remote-provider",
         &hex_hash(&unit.0),
-        "task_ready_rejected",
+        "unit_ready_rejected",
         &message,
     );
     let _ = app.provider.fail_unit(unit, code, message.clone());
@@ -381,13 +381,13 @@ mod tests {
         let response = decode_response(&handle_app_payload(&request, &context).unwrap());
         assert!(
             matches!(response.body, AppResponse::Granted { .. }),
-            "reserve must not validate the task"
+            "reserve must not validate the unit"
         );
     }
 
     #[test]
-    fn task_ready_enqueues_unsupported_bundle_without_decoding() {
-        let dir = TempDir::new("service-task-ready");
+    fn unit_ready_enqueues_unsupported_plan_without_decoding() {
+        let dir = TempDir::new("service-unit-ready");
         let context = context(&dir);
         let project = dir.join("project");
         let out = project.join("out");
@@ -439,13 +439,13 @@ mod tests {
         let response = decode_response(&handle_app_payload(&request, &context).unwrap());
         // 校验推迟到分配 slot 之后：这里只接收，不解码。
         assert_eq!(response.body, AppResponse::Ack);
-        assert_eq!(context.task_queue.len(), 1);
+        assert_eq!(context.job_queue.len(), 1);
         assert!(staging_dir.exists());
     }
 
     #[test]
-    fn task_ready_enqueues_and_stays_queued() {
-        let dir = TempDir::new("service-task-ready-queue");
+    fn unit_ready_enqueues_and_stays_queued() {
+        let dir = TempDir::new("service-unit-ready-queue");
         let context = context(&dir);
         let project = dir.join("project-queue");
         let out = project.join("out");
@@ -496,7 +496,7 @@ mod tests {
         let request = encode_request(AppRequest::TaskReady { unit, lease_id });
         let response = decode_response(&handle_app_payload(&request, &context).unwrap());
         assert_eq!(response.body, AppResponse::Ack);
-        assert_eq!(context.task_queue.len(), 1);
+        assert_eq!(context.job_queue.len(), 1);
         assert_eq!(
             context.provider.unit_entry(&unit).unwrap().state,
             UnitState::Queued
@@ -504,7 +504,7 @@ mod tests {
     }
 
     #[test]
-    fn fetch_cached_does_not_create_task() {
+    fn fetch_cached_does_not_create_unit() {
         let dir = TempDir::new("service-fetch-cached");
         let context = context(&dir);
         let unit = UnitHash(Hash32([10; 32]));
@@ -515,11 +515,11 @@ mod tests {
         let response = decode_response(&handle_app_payload(&request, &context).unwrap());
         let lease_id = match response.body {
             AppResponse::Cached {
-                unit: cached_task,
+                unit: cached_unit,
                 artifacts,
                 lease_id,
             } => {
-                assert_eq!(cached_task, unit);
+                assert_eq!(cached_unit, unit);
                 assert_eq!(artifacts, vec![output]);
                 lease_id
             }
@@ -635,16 +635,16 @@ mod tests {
     }
 
     #[test]
-    fn reserve_ignores_cache_and_status_reports_task_only() {
+    fn reserve_ignores_cache_and_status_reports_unit_only() {
         let dir = TempDir::new("service");
         let context = context(&dir);
 
         // 缓存里有结果，Reserve 也只回答算力。
-        let cached_task = UnitHash(Hash32([4; 32]));
-        let _ = seed_output(&context, cached_task, b"cached");
+        let cached_unit = UnitHash(Hash32([4; 32]));
+        let _ = seed_output(&context, cached_unit, b"cached");
         let request = encode_request(AppRequest::Reserve {
             consumer: PeerId::new("consumer"),
-            unit: cached_task,
+            unit: cached_unit,
             slots: 1,
             plan_hash: Hash32([5; 32]),
             toolchain_id: String::new(),
@@ -655,14 +655,14 @@ mod tests {
             matches!(response.body, AppResponse::Granted { .. }),
             "reserve must not return cached results"
         );
-        context.provider.discard_unit(cached_task);
+        context.provider.discard_unit(cached_unit);
 
         // 任务完成并 Ack 之后，Status 不再拿缓存兜底。
-        let ack_task = UnitHash(Hash32([6; 32]));
-        let ack_output = seed_output(&context, ack_task, b"done");
+        let ack_unit = UnitHash(Hash32([6; 32]));
+        let ack_output = seed_output(&context, ack_unit, b"done");
         let lease_id = match context.provider.reserve(
             PeerId::new("consumer"),
-            ack_task,
+            ack_unit,
             1,
             Hash32([7; 32]),
             String::new(),
@@ -674,16 +674,16 @@ mod tests {
         assert_eq!(
             context
                 .provider
-                .complete_unit(ack_task, vec![ack_output.clone()]),
+                .complete_unit(ack_unit, vec![ack_output.clone()]),
             AppResponse::Ack
         );
 
         let request = encode_request(AppRequest::ResultAck { lease_id });
         let response = decode_response(&handle_app_payload(&request, &context).unwrap());
         assert_eq!(response.body, AppResponse::Ack);
-        assert!(context.provider.unit_entry(&ack_task).is_none());
+        assert!(context.provider.unit_entry(&ack_unit).is_none());
 
-        let request = encode_request(AppRequest::Status { unit: ack_task });
+        let request = encode_request(AppRequest::Status { unit: ack_unit });
         let response = decode_response(&handle_app_payload(&request, &context).unwrap());
         assert!(matches!(
             response.body,

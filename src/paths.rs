@@ -64,7 +64,7 @@ pub fn cache_path() -> PathBuf {
     PathBuf::from("./cache")
 }
 
-/// Local wrapper -> sidecar task socket.
+/// Local wrapper -> unit socket.
 pub fn task_socket_path() -> PathBuf {
     if let Some(path) = env_path("NEXUSCOMPILE_TASK_SOCKET") {
         return path;

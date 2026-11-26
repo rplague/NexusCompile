@@ -1,4 +1,4 @@
-//! Consumer-side remote task coordinator.
+//! Consumer-side remote unit coordinator.
 
 use crate::compile::plan::{UnitJob, UnitPlan, decode_plan};
 use crate::compile::unit_cache::UnitCache;
@@ -25,7 +25,7 @@ const CACHE_FETCH_TIMEOUT: Duration = Duration::from_secs(2);
 const ARTIFACT_CHUNK: u64 = 4 * 1024 * 1024;
 /// Deadline for a single `ArtifactGet`.
 const ARTIFACT_TIMEOUT: Duration = Duration::from_secs(60);
-/// Deadline for importing all missing dependency units of one task.
+/// Deadline for fetching all missing dependency units of one job.
 const IMPORT_TOTAL: Duration = Duration::from_secs(300);
 
 /// 本地容量准入的结果。`Busy` 表示「现在没有 slot」，调用方应回队等待而不是失败。
@@ -62,7 +62,7 @@ impl Coordinator {
         }
     }
 
-    /// Import one unit from a peer that has it recorded as a source.
+    /// Fetch one unit from a peer that has it recorded as a source.
     pub(crate) async fn fetch_unit(&self, unit: UnitHash) -> Option<Vec<ArtifactRef>> {
         let providers = self.consumer.unit_sources_of(&unit);
         if providers.is_empty() {
@@ -178,10 +178,10 @@ impl Coordinator {
             let _ = self.provider.fail_unit(
                 unit,
                 crate::compile_protocol::ErrorCode::Internal,
-                "local task was not ready",
+                "local unit was not ready",
             );
             self.provider.discard_unit(unit);
-            return Err(JobError::new("reserve_error", "local task was not ready"));
+            return Err(JobError::new("reserve_error", "local unit was not ready"));
         }
 
         if let Err(error) = self.fetch_missing_deps(&job).await {
@@ -203,16 +203,16 @@ impl Coordinator {
         .map_err(|error| JobError::new("join_error", error.to_string()))?;
 
         match &result {
-            Ok(task_result) if task_result.exit_code == 0 => {
+            Ok(job_result) if job_result.exit_code == 0 => {
                 self.provider
-                    .complete_unit(unit, task_result.artifacts.clone());
+                    .complete_unit(unit, job_result.artifacts.clone());
                 self.provider.result_ack(lease);
             }
-            Ok(task_result) => {
+            Ok(job_result) => {
                 self.provider.fail_unit(
                     unit,
                     crate::compile_protocol::ErrorCode::Compile,
-                    format!("rustc exited with {}", task_result.exit_code),
+                    format!("rustc exited with {}", job_result.exit_code),
                 );
                 self.provider.discard_unit(unit);
             }
@@ -252,7 +252,7 @@ impl Coordinator {
             self.provider.unit_ready(unit, lease_id),
             crate::compile_protocol::AppResponse::Ack
         ) {
-            return Err(JobError::new("reserve_error", "remote task was not ready"));
+            return Err(JobError::new("reserve_error", "remote unit was not ready"));
         }
         let plan = decode_plan(&job.plan_bytes)
             .map_err(|error| JobError::new("plan_error", error))?;
@@ -260,14 +260,14 @@ impl Coordinator {
             .provider
             .unit_entry(&unit)
             .map(|entry| entry.consumer)
-            .ok_or_else(|| JobError::new("unit_missing", "task entry vanished"))?;
+            .ok_or_else(|| JobError::new("unit_missing", "unit entry vanished"))?;
         if let Err(error) = self.fetch_missing_units(&plan, &requester).await {
             self.provider
                 .fail_unit(unit, ErrorCode::Internal, error.message.clone());
             self.workspace.remove_work_dir(&unit);
             return Err(error);
         }
-        Ok(crate::pool::spawn_task(
+        Ok(crate::pool::spawn_unit_job(
             self.provider.clone(),
             self.cache.clone(),
             self.workspace.clone(),
@@ -276,7 +276,7 @@ impl Coordinator {
         ))
     }
 
-    /// Import one unit from the recorded sources, then from the requester.
+    /// Fetch one unit from the recorded sources, then from the requester.
     async fn fetch_unit_from(&self, unit: UnitHash, requester: &PeerId) -> bool {
         let mut candidates: Vec<PeerId> = self
             .consumer
@@ -317,7 +317,7 @@ impl Coordinator {
         false
     }
 
-    /// Import dependency units a locally executed task is missing.
+    /// Fetch dependency units a locally executed job is missing.
     ///
     /// The local path uses the same rule as the provider path: look in the local
     /// store, then in the recorded sources, then fail with `unit_missing`.
@@ -340,7 +340,7 @@ impl Coordinator {
         Ok(())
     }
 
-    /// Import every dependency unit this node does not hold yet.
+    /// Fetch every dependency unit this node does not hold yet.
     ///
     /// Dependencies are addressed by producing unit, so one import brings all
     /// artifacts of that unit along with it.
@@ -408,13 +408,13 @@ impl Coordinator {
     fn retry_provider(
         &self,
         provider: &crate::compile_protocol::PeerId,
-        task: &str,
+        unit_text: &str,
         reason: &str,
     ) {
         LogStruct::new(
             LogLevel::Debug,
             "远端重试",
-            format!("provider={provider} unit={task} reason={reason}"),
+            format!("provider={provider} unit={unit_text} reason={reason}"),
         )
         .emit();
     }
@@ -424,7 +424,7 @@ impl Coordinator {
         job: &UnitJob,
         providers: Vec<PeerId>,
     ) -> Option<Result<JobResult, JobError>> {
-        let task = hex_hash(&job.unit.0);
+        let unit_text = hex_hash(&job.unit.0);
         let transfer = RemoteTransfer::new(
             self.control.clone(),
             self.cache.clone(),
@@ -462,13 +462,13 @@ impl Coordinator {
                     lease_id
                 }
                 Ok(AppResponse::Busy { .. }) => {
-                    self.retry_provider(&provider, &task, "reserve_busy");
+                    self.retry_provider(&provider, &unit_text, "reserve_busy");
                     continue;
                 }
                 Ok(AppResponse::Rejected { code, message }) => {
                     self.retry_provider(
                         &provider,
-                        &task,
+                        &unit_text,
                         &format!("reserve_rejected code={code:?} message={message}"),
                     );
                     continue;
@@ -476,7 +476,7 @@ impl Coordinator {
                 Ok(other) => {
                     self.retry_provider(
                         &provider,
-                        &task,
+                        &unit_text,
                         &format!("reserve_unexpected response={other:?}"),
                     );
                     continue;
@@ -484,7 +484,7 @@ impl Coordinator {
                 Err(error) => {
                     self.retry_provider(
                         &provider,
-                        &task,
+                        &unit_text,
                         &format!("reserve_error message={error}"),
                     );
                     continue;
@@ -502,7 +502,7 @@ impl Coordinator {
                     AppRequest::Cancel { unit },
                 )
                 .await;
-                self.retry_provider(&provider, &task, &format!("upload_error message={error}"));
+                self.retry_provider(&provider, &unit_text, &format!("upload_error message={error}"));
                 return Some(Err(JobError::new("put_error", error)));
             }
             match control::send(
@@ -520,22 +520,22 @@ impl Coordinator {
                 Ok(other) => {
                     self.retry_provider(
                         &provider,
-                        &task,
-                        &format!("task_ready_rejected response={other:?}"),
+                        &unit_text,
+                        &format!("unit_ready_rejected response={other:?}"),
                     );
                     continue;
                 }
                 Err(error) => {
                     self.retry_provider(
                         &provider,
-                        &task,
-                        &format!("task_ready_error message={}", error.message),
+                        &unit_text,
+                        &format!("unit_ready_error message={}", error.message),
                     );
                     continue;
                 }
             }
 
-            match transfer.wait_for_task(&provider, unit, lease).await {
+            match transfer.wait_for_unit(&provider, unit, lease).await {
                 RemoteOutcome::Success(artifacts) => {
                     self.consumer.record_unit_source(job.unit, &provider);
                     LogStruct::new(
@@ -584,7 +584,7 @@ impl Coordinator {
                         AppRequest::Cancel { unit },
                     )
                     .await;
-                    self.retry_provider(&provider, &task, "remote_retry");
+                    self.retry_provider(&provider, &unit_text, "remote_retry");
                     continue;
                 }
             }
@@ -601,7 +601,7 @@ pub(super) enum RemoteOutcome {
 }
 
 const CHUNK_SIZE: usize = 1024 * 1024;
-const TASK_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+const UNIT_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
 struct RemoteTransfer {
     control: ControlHandle,
@@ -674,14 +674,14 @@ impl RemoteTransfer {
                 )
                 .await?;
             if response != AppResponse::Ack {
-                return Err("provider rejected task data".into());
+                return Err("provider rejected unit data".into());
             }
             offset = end;
         }
         Ok(())
     }
 
-    async fn wait_for_task(
+    async fn wait_for_unit(
         &self,
         provider: &PeerId,
         unit: UnitHash,
@@ -730,7 +730,7 @@ impl RemoteTransfer {
             }
         };
 
-        match timeout(TASK_TIMEOUT, poll).await {
+        match timeout(UNIT_TIMEOUT, poll).await {
             Ok(outcome) => outcome,
             Err(_) => RemoteOutcome::Retry,
         }
@@ -1025,7 +1025,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn import_skips_units_present_locally() {
+    async fn fetch_skips_units_present_locally() {
         let root = TempDir::new("import-skip");
         let control = UnitControl::new(vec![(unit(1), vec![("libdep.rlib", b"x".to_vec())])]);
         let (coordinator, cache, _consumer) = coordinator(&root, control.clone());
@@ -1065,7 +1065,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn import_rejects_checksum_mismatch() {
+    async fn fetch_rejects_checksum_mismatch() {
         let root = TempDir::new("import-checksum");
         let control = UnitControl::new(vec![(unit(3), vec![("libdep.rlib", b"real bytes".to_vec())])]);
         control.corrupt(unit(3), "libdep.rlib", b"fake bytes".to_vec());
@@ -1079,7 +1079,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn import_uses_recorded_source_first() {
+    async fn fetch_uses_recorded_source_first() {
         let root = TempDir::new("import-source");
         let control = UnitControl::new(vec![(unit(4), vec![("libdep.rlib", b"from table".to_vec())])]);
         let (coordinator, _cache, consumer) = coordinator(&root, control.clone());
@@ -1129,7 +1129,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn local_deps_are_imported_from_sources() {
+    async fn missing_deps_are_fetched_from_sources() {
         let root = TempDir::new("local-import");
         let control = UnitControl::new(vec![(
             unit(7),
@@ -1147,7 +1147,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn local_deps_fail_with_unit_missing() {
+    async fn missing_deps_fail_with_unit_missing() {
         let root = TempDir::new("local-import-missing");
         let control = UnitControl::new(Vec::new());
         let (coordinator, _cache, _consumer) = coordinator(&root, control);

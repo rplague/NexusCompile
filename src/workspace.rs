@@ -1,4 +1,4 @@
-//! Scratch space for staging builds and provider task directories.
+//! Scratch space for staging builds and provider work directories.
 
 use std::fs;
 use std::io;

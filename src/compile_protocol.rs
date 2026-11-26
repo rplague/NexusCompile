@@ -1,4 +1,4 @@
-//! Application protocol carried inside NexusNet sidecar service requests.
+//! Application protocol carried inside NexusNet backend service requests.
 
 use serde::de::{Deserializer, Error as DeError};
 use serde::ser::Serializer;
@@ -131,7 +131,7 @@ pub enum ErrorCode {
     Internal,
 }
 
-/// Task state returned by Status.
+/// Unit state returned by Status.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum UnitState {

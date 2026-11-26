@@ -494,8 +494,8 @@ fn add_artifact(
 
 /// Read `<artifact>.nexus`, which stores the unit hash that produced it.
 fn read_unit_marker(path: &Path) -> Option<UnitHash> {
-    let sidecar = PathBuf::from(format!("{}.nexus", path.display()));
-    let text = std::fs::read_to_string(sidecar).ok()?;
+    let marker_path = PathBuf::from(format!("{}.nexus", path.display()));
+    let text = std::fs::read_to_string(marker_path).ok()?;
     let text = text.trim();
     if text.len() != 64 || !text.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return None;
@@ -616,7 +616,7 @@ fn canonicalize_extern(value: &str) -> String {
 fn canonicalize_link_path(value: &str, native_out_dir: Option<&Path>) -> String {
     let (kind, path) = value.split_once('=').unwrap_or(("unknown", value));
     // Build scripts put native libraries in OUT_DIR and emit
-    // `-L native=<OUT_DIR>`. Those files are bundled under `out/`, so the
+    // `-L native=<OUT_DIR>`. Those files are inlined under `out/`, so the
     // search path must follow them instead of pointing at `deps/native`,
     // which only carries copied dependency artifacts. `--out-dir` is not the
     // same directory (it is usually `target/<profile>/deps`).
@@ -935,7 +935,7 @@ mod tests {
     }
 
     #[test]
-    fn native_link_dir_in_build_out_dir_follows_the_out_bundle() {
+    fn native_link_dir_in_build_out_dir_follows_the_out_group() {
         let root = TempDir::new("manifest-native-link");
         let deps = root.join("deps");
         let build_out = root.join("build").join("out");
@@ -1004,7 +1004,7 @@ mod tests {
     }
 
     #[test]
-    fn link_dir_is_bundled_whole() {
+    fn link_dir_is_inlined_whole() {
         let root = TempDir::new("manifest-closure");
         let profile = root.join("profile");
         let out = profile.join("deps");
@@ -1030,7 +1030,7 @@ mod tests {
             paths
                 .iter()
                 .any(|path| path.starts_with("deps/dependency/libunrelated")),
-            "without markers a `-L` directory is bundled whole"
+            "without markers a `-L` directory is inlined whole"
         );
     }
 
@@ -1093,7 +1093,7 @@ mod tests {
         assert!(paths.contains(&"deps/dependency/libgamma-3333333333333333.rlib"));
         assert!(
             !paths.iter().any(|path| path.contains("libnoise")),
-            "an artifact outside the closure must not be bundled"
+            "an artifact outside the closure must not be inlined"
         );
     }
 

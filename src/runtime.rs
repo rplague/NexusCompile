@@ -19,7 +19,7 @@ use crate::compile_protocol::PeerId;
 use crate::config::{ConfigError, ConfigHandle, ServiceConfig};
 use crate::connection;
 use crate::control::{self, ControlHandle};
-use crate::local_task;
+use crate::unit_socket;
 use crate::log::{LogLevel, LogStruct};
 use crate::paths;
 use crate::pool;
@@ -200,7 +200,7 @@ pub async fn start(options: RuntimeOptions) -> Result<RuntimeHandle, RuntimeErro
         LogStruct::new(LogLevel::Warning, "清理暂存目录失败", error.to_string()).emit();
     }
     let control = new_control();
-    let task_queue = Arc::new(JobQueue::new());
+    let job_queue = Arc::new(JobQueue::new());
     let app = AppState::new(
         provider.clone(),
         consumer.clone(),
@@ -208,7 +208,7 @@ pub async fn start(options: RuntimeOptions) -> Result<RuntimeHandle, RuntimeErro
         workspace.clone(),
         config_handle.clone(),
         control.clone(),
-        task_queue.clone(),
+        job_queue.clone(),
     );
     let coordinator = Arc::new(Coordinator::new(
         provider.clone(),
@@ -218,7 +218,7 @@ pub async fn start(options: RuntimeOptions) -> Result<RuntimeHandle, RuntimeErro
         control.clone(),
         config.clone(),
     ));
-    let scheduler = Arc::new(JobScheduler::new(task_queue.clone(), coordinator.clone()));
+    let scheduler = Arc::new(JobScheduler::new(job_queue.clone(), coordinator.clone()));
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let (done_tx, done_rx) = watch::channel(None);
@@ -226,7 +226,7 @@ pub async fn start(options: RuntimeOptions) -> Result<RuntimeHandle, RuntimeErro
         app,
         coordinator,
         scheduler,
-        task_queue,
+        job_queue,
         cache,
         workspace,
         control,
@@ -255,7 +255,7 @@ struct RuntimeServices {
     app: AppState,
     coordinator: Arc<Coordinator>,
     scheduler: Arc<JobScheduler>,
-    task_queue: Arc<JobQueue>,
+    job_queue: Arc<JobQueue>,
     cache: Arc<UnitCache>,
     workspace: Arc<Workspace>,
     control: ControlHandle,
@@ -266,15 +266,15 @@ struct RuntimeServices {
     task_socket: PathBuf,
 }
 
-struct ServerTasks {
+struct ServerHandles {
     cache_sweeper: Option<JoinHandle<()>>,
     pool: Option<JoinHandle<()>>,
     scheduler: Option<JoinHandle<()>>,
-    task_service: Option<JoinHandle<()>>,
+    unit_service: Option<JoinHandle<()>>,
     task_socket: PathBuf,
 }
 
-impl ServerTasks {
+impl ServerHandles {
     async fn shutdown(&mut self) {
         if let Some(task) = self.cache_sweeper.take() {
             task.abort();
@@ -293,7 +293,7 @@ impl ServerTasks {
         {
             task.abort();
         }
-        if let Some(task) = self.task_service.take() {
+        if let Some(task) = self.unit_service.take() {
             task.abort();
         }
         let _ = std::fs::remove_file(&self.task_socket);
@@ -311,7 +311,7 @@ impl Drop for ServerTasks {
         if let Some(task) = self.scheduler.take() {
             task.abort();
         }
-        if let Some(task) = self.task_service.take() {
+        if let Some(task) = self.unit_service.take() {
             task.abort();
         }
         let _ = std::fs::remove_file(&self.task_socket);
@@ -327,7 +327,7 @@ async fn run_server(
         app,
         coordinator,
         scheduler,
-        task_queue,
+        job_queue,
         cache,
         workspace,
         control,
@@ -347,19 +347,19 @@ async fn run_server(
         source,
     ));
     let scheduler_task = tokio::spawn(scheduler.run(shutdown_rx.clone()));
-    let task_service = bind_task_service(
+    let unit_service = bind_unit_socket(
         &task_socket,
         coordinator,
-        task_queue,
+        job_queue,
         cache.clone(),
         workspace,
     );
 
-    let mut tasks = ServerTasks {
+    let mut handles = ServerHandles {
         cache_sweeper: Some(cache_sweep_task),
         pool: Some(pool_task),
         scheduler: Some(scheduler_task),
-        task_service,
+        unit_service,
         task_socket: task_socket.clone(),
     };
     let mut connections = JoinSet::new();
@@ -401,7 +401,7 @@ async fn run_server(
     };
 
     drop(listener);
-    tasks.shutdown().await;
+    handles.shutdown().await;
     connections.shutdown().await;
     result
 }
@@ -416,14 +416,14 @@ fn spawn_cache_sweeper(cache: Arc<UnitCache>) -> JoinHandle<()> {
     })
 }
 
-fn bind_task_service(
+fn bind_unit_socket(
     socket: &std::path::Path,
     coordinator: Arc<Coordinator>,
-    task_queue: Arc<JobQueue>,
+    job_queue: Arc<JobQueue>,
     cache: Arc<UnitCache>,
     workspace: Arc<Workspace>,
 ) -> Option<JoinHandle<()>> {
-    match local_task::bind(socket) {
+    match unit_socket::bind(socket) {
         Ok(listener) => {
             LogStruct::new(
                 LogLevel::Important,
@@ -434,7 +434,7 @@ fn bind_task_service(
             Some(tokio::spawn(local_task::run(
                 listener,
                 coordinator,
-                task_queue,
+                job_queue,
                 cache,
                 workspace,
                 tokio::runtime::Handle::current(),

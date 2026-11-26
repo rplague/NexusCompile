@@ -16,7 +16,7 @@ use crate::util::args;
 use crate::util::process;
 use crate::workspace::Workspace;
 
-/// Execute one validated, materialized task.
+/// Execute one validated, materialized unit job.
 pub fn execute_job(
     job: &UnitJob,
     rustc: &str,
@@ -26,7 +26,7 @@ pub fn execute_job(
 ) -> Result<JobResult, JobError> {
     let digest_prefix = &hex_hash(&job.unit.0)[..8];
     let prepared_job = job.prepare(cache)?;
-    let task = &prepared_job.invocation;
+    let invocation = &prepared_job.invocation;
 
     let staging = workspace
         .staging_dir(&job.unit)
@@ -37,7 +37,7 @@ pub fn execute_job(
         return Err(JobError::new("cache_error", error.to_string()));
     }
 
-    let exec_args = match rewrite_out_dir(&task.args, &staging_out) {
+    let exec_args = match rewrite_out_dir(&invocation.args, &staging_out) {
         Some(args) => args,
         None => {
             let _ = fs::remove_dir_all(&staging);
@@ -55,15 +55,15 @@ pub fn execute_job(
         topic,
         format!(
             "unit={digest_prefix}, crate={}",
-            args::value(&task.args, "--crate-name").unwrap_or_default()
+            args::value(&invocation.args, "--crate-name").unwrap_or_default()
         ),
     )
     .emit();
 
     let output = Command::new(rustc)
         .args(&exec_args)
-        .current_dir(&task.cwd)
-        .envs(&task.env)
+        .current_dir(&invocation.cwd)
+        .envs(&invocation.env)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -85,11 +85,11 @@ pub fn execute_job(
             &hex_hash(&job.unit.0),
             &prepared_job.manifest.crate_name,
             rustc,
-            &task.cwd.to_string_lossy(),
+            &invocation.cwd.to_string_lossy(),
             exit_code,
             duration_ms,
-            &task.args,
-            &task.env,
+            &invocation.args,
+            &invocation.env,
             &output.stdout,
             &output.stderr,
             Some(&prepared_job.manifest),
@@ -109,7 +109,7 @@ pub fn execute_job(
         });
     }
 
-    if let Err(error) = rewrite_dep_info_files(&staging_out, &task.out_dir) {
+    if let Err(error) = rewrite_dep_info_files(&staging_out, &invocation.out_dir) {
         let _ = fs::remove_dir_all(&staging);
         return Err(JobError::new("artifact_error", error.to_string()));
     }
@@ -126,7 +126,7 @@ pub fn execute_job(
         }
     };
 
-    if let Err(error) = cache.materialize_artifacts(&job.unit, &artifacts, &task.out_dir) {
+    if let Err(error) = cache.materialize_artifacts(&job.unit, &artifacts, &invocation.out_dir) {
         let _ = fs::remove_dir_all(&staging);
         return Err(JobError::new("artifact_error", error.to_string()));
     }

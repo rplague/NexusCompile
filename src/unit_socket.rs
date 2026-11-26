@@ -1,4 +1,4 @@
-//! Local task transport for manifest/bundle based compilation.
+//! Local unit transport: plan upload, unit execution, artifact transfer.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Seek, SeekFrom, Write};
@@ -15,7 +15,7 @@ use crate::compile::hash::hex_hash;
 use crate::compile::unit_cache::UnitCache;
 use crate::compile::{JobError, JobResult};
 use crate::compile_protocol::{ArtifactRef, Hash32, UnitHash};
-use crate::local_task_protocol;
+use crate::unit_socket_protocol;
 use crate::unit_socket_protocol::{
     UNIT_SOCKET_PROTOCOL_VERSION, SocketRequest, SocketRequestBody, SocketResponse,
     SocketResponseBody,
@@ -64,7 +64,7 @@ fn prepare_stream(stream: UnixStream) -> io::Result<std::os::unix::net::UnixStre
 pub async fn run(
     listener: UnixListener,
     coordinator: Arc<Coordinator>,
-    task_queue: Arc<JobQueue>,
+    job_queue: Arc<JobQueue>,
     cache: Arc<UnitCache>,
     workspace: Arc<Workspace>,
     handle: Handle,
@@ -73,13 +73,13 @@ pub async fn run(
         match listener.accept().await {
             Ok((stream, _)) => {
                 let coordinator = coordinator.clone();
-                let task_queue = task_queue.clone();
+                let job_queue = job_queue.clone();
                 let cache = cache.clone();
                 let workspace = workspace.clone();
                 let handle = handle.clone();
                 tokio::task::spawn_blocking(move || {
                     if let Err(error) =
-                        handle_stream(stream, coordinator, task_queue, cache, workspace, handle)
+                        handle_stream(stream, coordinator, job_queue, cache, workspace, handle)
                     {
                         LogStruct::new(LogLevel::Warning, "本地请求失败", error.to_string())
                             .emit();
@@ -114,7 +114,7 @@ struct Session {
 fn handle_stream(
     stream: UnixStream,
     coordinator: Arc<Coordinator>,
-    task_queue: Arc<JobQueue>,
+    job_queue: Arc<JobQueue>,
     cache: Arc<UnitCache>,
     workspace: Arc<Workspace>,
     handle: Handle,
@@ -123,11 +123,11 @@ fn handle_stream(
     let mut session: Option<Session> = None;
 
     loop {
-        let request: SocketRequest = local_task_protocol::read_message(&mut stream)?;
+        let request: SocketRequest = unit_socket_protocol::read_message(&mut stream)?;
         if request.v != UNIT_SOCKET_PROTOCOL_VERSION {
-            local_task_protocol::write_message(
+            unit_socket_protocol::write_message(
                 &mut stream,
-                &SocketResponse::error("unsupported_version", "unsupported task protocol"),
+                &SocketResponse::error("unsupported_version", "unsupported unit socket protocol"),
             )?;
             return Ok(());
         }
@@ -141,7 +141,7 @@ fn handle_stream(
                     Some(artifacts) => SocketResponseBody::Hit { artifacts },
                     None => SocketResponseBody::Miss,
                 };
-                local_task_protocol::write_message(&mut stream, &SocketResponse::new(body))?;
+                unit_socket_protocol::write_message(&mut stream, &SocketResponse::new(body))?;
             }
             SocketRequestBody::Start {
                 unit,
@@ -151,9 +151,9 @@ fn handle_stream(
                 target,
             } => {
                 if session.is_some() {
-                    local_task_protocol::write_message(
+                    unit_socket_protocol::write_message(
                         &mut stream,
-                        &SocketResponse::error("invalid_state", "task already started"),
+                        &SocketResponse::error("invalid_state", "plan upload already started"),
                     )?;
                     return Ok(());
                 }
@@ -178,7 +178,7 @@ fn handle_stream(
                     plan,
                     received: 0,
                 });
-                local_task_protocol::write_message(
+                unit_socket_protocol::write_message(
                     &mut stream,
                     &SocketResponse::new(SocketResponseBody::Ack),
                 )?;
@@ -189,71 +189,71 @@ fn handle_stream(
                 data,
             } => {
                 let Some(current) = session.as_mut() else {
-                    local_task_protocol::write_message(
+                    unit_socket_protocol::write_message(
                         &mut stream,
-                        &SocketResponse::error("invalid_state", "task not started"),
+                        &SocketResponse::error("invalid_state", "plan upload not started"),
                     )?;
                     return Ok(());
                 };
                 if current.unit != unit {
-                    local_task_protocol::write_message(
+                    unit_socket_protocol::write_message(
                         &mut stream,
-                        &SocketResponse::error("invalid_state", "task id mismatch"),
+                        &SocketResponse::error("invalid_state", "unit mismatch"),
                     )?;
                     return Ok(());
                 }
                 if offset != current.received {
-                    local_task_protocol::write_message(
+                    unit_socket_protocol::write_message(
                         &mut stream,
-                        &SocketResponse::error("invalid_state", "non-contiguous bundle chunk"),
+                        &SocketResponse::error("invalid_state", "non-contiguous plan chunk"),
                     )?;
                     return Ok(());
                 }
                 let next = current.received.saturating_add(data.len() as u64);
                 if next > current.plan_len {
-                    local_task_protocol::write_message(
+                    unit_socket_protocol::write_message(
                         &mut stream,
-                        &SocketResponse::error("invalid_state", "bundle chunk overflow"),
+                        &SocketResponse::error("invalid_state", "plan chunk overflow"),
                     )?;
                     return Ok(());
                 }
                 current.plan.seek(SeekFrom::Start(offset))?;
                 current.plan.write_all(&data)?;
                 current.received = next;
-                local_task_protocol::write_message(
+                unit_socket_protocol::write_message(
                     &mut stream,
                     &SocketResponse::new(SocketResponseBody::Ack),
                 )?;
             }
             SocketRequestBody::Ready { unit } => {
                 let Some(current) = session.take() else {
-                    local_task_protocol::write_message(
+                    unit_socket_protocol::write_message(
                         &mut stream,
-                        &SocketResponse::error("invalid_state", "task not started"),
+                        &SocketResponse::error("invalid_state", "plan upload not started"),
                     )?;
                     return Ok(());
                 };
                 if current.unit != unit {
-                    local_task_protocol::write_message(
+                    unit_socket_protocol::write_message(
                         &mut stream,
-                        &SocketResponse::error("invalid_state", "task id mismatch"),
+                        &SocketResponse::error("invalid_state", "unit mismatch"),
                     )?;
                     return Ok(());
                 }
                 if current.received != current.plan_len {
-                    local_task_protocol::write_message(
+                    unit_socket_protocol::write_message(
                         &mut stream,
-                        &SocketResponse::error("invalid_state", "incomplete bundle"),
+                        &SocketResponse::error("invalid_state", "incomplete plan"),
                     )?;
                     return Ok(());
                 }
-                let response = process_task(&task_queue, &handle, &current);
+                let response = process_job(&job_queue, &handle, &current);
                 if let SocketResponseBody::Error { code, message } = &response.body {
                     log_unit_error("local", &hex_hash(&current.unit.0), code, message);
                 }
-                local_task_protocol::write_message(&mut stream, &response)?;
+                unit_socket_protocol::write_message(&mut stream, &response)?;
                 if matches!(response.body, SocketResponseBody::Done { .. }) {
-                    // Keep the task directory until the wrapper acknowledges.
+                    // Keep the staging directory until the wrapper acknowledges.
                     session = Some(Session {
                         unit: current.unit,
                         staging_dir: current.staging_dir,
@@ -279,15 +279,15 @@ fn handle_stream(
                 if let Some(current) = session.as_ref()
                     && current.unit != unit
                 {
-                    local_task_protocol::write_message(
+                    unit_socket_protocol::write_message(
                         &mut stream,
-                        &SocketResponse::error("invalid_state", "task id mismatch"),
+                        &SocketResponse::error("invalid_state", "unit mismatch"),
                     )?;
                     return Ok(());
                 }
                 match cache.store().read_chunk(&unit, &path, offset, len as usize) {
                     Ok(data) => {
-                        local_task_protocol::write_message(
+                        unit_socket_protocol::write_message(
                             &mut stream,
                             &SocketResponse::new(SocketResponseBody::Chunk {
                                 unit,
@@ -298,7 +298,7 @@ fn handle_stream(
                         )?;
                     }
                     Err(error) => {
-                        local_task_protocol::write_message(
+                        unit_socket_protocol::write_message(
                             &mut stream,
                             &SocketResponse::error("artifact_error", error.to_string()),
                         )?;
@@ -320,20 +320,20 @@ fn handle_stream(
                     Ok(()) => SocketResponse::new(SocketResponseBody::Ack),
                     Err(message) => SocketResponse::error("put_error", message),
                 };
-                local_task_protocol::write_message(&mut stream, &body)?;
+                unit_socket_protocol::write_message(&mut stream, &body)?;
             }
             SocketRequestBody::Ack { unit } => {
                 if let Some(current) = session.take() {
                     if current.unit != unit {
-                        local_task_protocol::write_message(
+                        unit_socket_protocol::write_message(
                             &mut stream,
-                            &SocketResponse::error("invalid_state", "task id mismatch"),
+                            &SocketResponse::error("invalid_state", "unit mismatch"),
                         )?;
                         return Ok(());
                     }
                     let _ = fs::remove_dir_all(&current.staging_dir);
                 }
-                local_task_protocol::write_message(
+                unit_socket_protocol::write_message(
                     &mut stream,
                     &SocketResponse::new(SocketResponseBody::Ack),
                 )?;
@@ -402,8 +402,8 @@ fn put_artifact(
         .map_err(|error| error.to_string())
 }
 
-fn process_task(
-    task_queue: &Arc<JobQueue>,
+fn process_job(
+    job_queue: &Arc<JobQueue>,
     handle: &Handle,
     session: &Session,
 ) -> SocketResponse {
@@ -421,7 +421,7 @@ fn process_task(
     };
 
     let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
-    task_queue.push_back(QueuedJob {
+    job_queue.push_back(QueuedJob {
         job,
         origin: JobOrigin::Local,
         reply: JobReply::Local(reply_tx),
@@ -429,12 +429,12 @@ fn process_task(
     });
 
     match handle.block_on(reply_rx) {
-        Ok(result) => task_result_to_local_response(result),
-        Err(_) => SocketResponse::error("internal", "task scheduler stopped"),
+        Ok(result) => job_result_to_response(result),
+        Err(_) => SocketResponse::error("internal", "job scheduler stopped"),
     }
 }
 
-fn task_result_to_local_response(result: Result<JobResult, JobError>) -> SocketResponse {
+fn job_result_to_response(result: Result<JobResult, JobError>) -> SocketResponse {
     match result {
         Ok(result) if result.exit_code != 0 => {
             SocketResponse::new(SocketResponseBody::Failed {
@@ -464,7 +464,7 @@ mod tests {
     }
 
     #[test]
-    fn upload_registers_artifact_under_its_unit() {
+    fn artifact_put_registers_artifact_under_its_unit() {
         let root = TempDir::new("upload-store");
         let (cache, workspace) = context(&root);
         let unit = UnitHash(Hash32([7; 32]));
@@ -480,7 +480,7 @@ mod tests {
     }
 
     #[test]
-    fn upload_is_assembled_from_chunks() {
+    fn artifact_put_is_assembled_from_chunks() {
         let root = TempDir::new("upload-chunks");
         let (cache, workspace) = context(&root);
         let unit = UnitHash(Hash32([8; 32]));
@@ -499,7 +499,7 @@ mod tests {
     }
 
     #[test]
-    fn upload_rejects_unsafe_path() {
+    fn artifact_put_rejects_unsafe_path() {
         let root = TempDir::new("upload-unsafe");
         let (cache, workspace) = context(&root);
 

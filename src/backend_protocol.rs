@@ -1,4 +1,4 @@
-//! Node <-> sidecar protocol v2 contract.
+//! Node <-> NexusNet backend protocol contract.
 //!
 //! Wire format: `u32_be(len) || cbor(message)`, `len <= MAX_FRAME`.
 //!
@@ -349,7 +349,7 @@ pub async fn write_frame<W: AsyncWrite + Unpin>(
 }
 
 mod wire {
-    //! sidecar 二进制字段编解码：写 `bstr`，读 `bstr` 或整数数组。
+    //! 后端二进制字段编解码：写 `bstr`，读 `bstr` 或整数数组。
     //!
     //! 与 NexusNet 0.7.x 的 `src/bytes_serde.rs` 保持一致。
 
