@@ -263,17 +263,6 @@ pub fn build_plan(
         });
     }
 
-    LogStruct::new(
-        LogLevel::Debug,
-        "unit plan",
-        format!(
-            "inline_files={} dep_refs={}",
-            inline.len(),
-            referenced.len()
-        ),
-    )
-    .emit();
-
     Ok(TaskPlan {
         schema: BUNDLE_SCHEMA,
         manifest: manifest.clone(),
