@@ -5,22 +5,22 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use crate::compile::plan::TaskJob;
+use crate::compile::plan::UnitJob;
 use crate::compile::hash::hex_hash;
 use crate::compile_protocol::{
-    APP_PROTOCOL_VERSION, AppRequest, AppResponse, Envelope, ErrorCode, PeerId, TaskState,
+    APP_PROTOCOL_VERSION, AppRequest, AppResponse, Envelope, ErrorCode, PeerId, UnitState,
 };
 use crate::control::ControlPlane;
-use crate::log::{LogLevel, LogStruct, log_task_error};
-use crate::protocol::{SidecarError, WhoamiInfo};
-use crate::scheduler::{QueuedTask, TaskOrigin, TaskReply};
+use crate::log::{LogLevel, LogStruct, log_unit_error};
+use crate::backend_protocol::{BackendError, WhoamiInfo};
+use crate::scheduler::{QueuedJob, JobOrigin, JobReply};
 use crate::state::AppState;
 use crate::plan_store::PlanStore;
 use crate::toolchain::resolve_toolchain;
 
 /// Boxed future so async business logic can be spawned from the connection loop.
 pub type ServiceFuture<'a> =
-    Pin<Box<dyn Future<Output = Result<Vec<u8>, SidecarError>> + Send + 'a>>;
+    Pin<Box<dyn Future<Output = Result<Vec<u8>, BackendError>> + Send + 'a>>;
 
 /// Service dispatcher. The connection layer only depends on this abstraction,
 /// which makes it trivial to inject an echo/mock dispatcher in tests.
@@ -44,7 +44,7 @@ pub async fn handle_service_request(
     service: &str,
     payload: &[u8],
     app: &AppState,
-) -> Result<Vec<u8>, SidecarError> {
+) -> Result<Vec<u8>, BackendError> {
     LogStruct::new(
         LogLevel::Debug,
         "服务请求",
@@ -56,13 +56,13 @@ pub async fn handle_service_request(
     let payload = payload.to_vec();
     tokio::task::spawn_blocking(move || handle_app_payload(&payload, &app))
         .await
-        .map_err(|error| SidecarError::new("internal", format!("service task failed: {error}")))?
+        .map_err(|error| BackendError::new("internal", format!("service task failed: {error}")))?
 }
 
 /// Decode, dispatch, and encode one application request.
-pub(crate) fn handle_app_payload(payload: &[u8], app: &AppState) -> Result<Vec<u8>, SidecarError> {
+pub(crate) fn handle_app_payload(payload: &[u8], app: &AppState) -> Result<Vec<u8>, BackendError> {
     let envelope: Envelope<AppRequest> = ciborium::de::from_reader(payload)
-        .map_err(|e| SidecarError::new("invalid_request", e.to_string()))?;
+        .map_err(|e| BackendError::new("invalid_request", e.to_string()))?;
 
     let response = if envelope.v != APP_PROTOCOL_VERSION {
         AppResponse::error(
@@ -75,7 +75,7 @@ pub(crate) fn handle_app_payload(payload: &[u8], app: &AppState) -> Result<Vec<u
 
     let mut result = Vec::new();
     ciborium::ser::into_writer(&Envelope::new(response), &mut result)
-        .map_err(|e| SidecarError::new("encode_error", e.to_string()))?;
+        .map_err(|e| BackendError::new("encode_error", e.to_string()))?;
     Ok(result)
 }
 
@@ -104,8 +104,8 @@ fn dispatch(request: AppRequest, app: &AppState) -> AppResponse {
                 .reserve(consumer, unit, slots, plan_hash, toolchain_id, target)
         }
         AppRequest::TaskReady { unit, lease_id } => {
-            let Some(entry) = app.provider.task_entry(&unit) else {
-                log_task_error(
+            let Some(entry) = app.provider.unit_entry(&unit) else {
+                log_unit_error(
                     "remote-provider",
                     &hex_hash(&unit.0),
                     "task_ready_unknown",
@@ -114,7 +114,7 @@ fn dispatch(request: AppRequest, app: &AppState) -> AppResponse {
                 return AppResponse::error(ErrorCode::NotFound, "unknown task");
             };
             if entry.lease_id != lease_id {
-                log_task_error(
+                log_unit_error(
                     "remote-provider",
                     &hex_hash(&unit.0),
                     "task_ready_lease_mismatch",
@@ -122,8 +122,8 @@ fn dispatch(request: AppRequest, app: &AppState) -> AppResponse {
                 );
                 return AppResponse::error(ErrorCode::NotFound, "lease does not match task");
             }
-            if !matches!(entry.state, TaskState::Queued) {
-                log_task_error(
+            if !matches!(entry.state, UnitState::Queued) {
+                log_unit_error(
                     "remote-provider",
                     &hex_hash(&unit.0),
                     "task_ready_state",
@@ -147,12 +147,12 @@ fn dispatch(request: AppRequest, app: &AppState) -> AppResponse {
                     );
                 }
             };
-            let job = match TaskJob::from_plan_file(
+            let job = match UnitJob::from_plan_file(
                 &plan_path,
                 unit,
                 entry.plan_hash,
                 plan_len,
-                app.workspace.unit_dir(&unit).join("work"),
+                app.workspace.work_dir(&unit).join("work"),
                 entry.toolchain_id.clone(),
                 entry.target.clone(),
             ) {
@@ -174,10 +174,10 @@ fn dispatch(request: AppRequest, app: &AppState) -> AppResponse {
                 }
             };
 
-            app.task_queue.push_back(QueuedTask {
+            app.task_queue.push_back(QueuedJob {
                 job,
-                origin: TaskOrigin::Remote { unit, lease_id },
-                reply: TaskReply::Remote,
+                origin: JobOrigin::Remote { unit, lease_id },
+                reply: JobReply::Remote,
                 rustc: Some(resolved.rustc),
             });
             AppResponse::Ack
@@ -211,8 +211,8 @@ fn dispatch(request: AppRequest, app: &AppState) -> AppResponse {
             offset,
             data,
         } => {
-            let Some(entry) = app.provider.task_entry(&unit) else {
-                log_task_error(
+            let Some(entry) = app.provider.unit_entry(&unit) else {
+                log_unit_error(
                     "remote-provider",
                     &hex_hash(&unit.0),
                     "plan_put_unknown",
@@ -221,7 +221,7 @@ fn dispatch(request: AppRequest, app: &AppState) -> AppResponse {
                 return AppResponse::error(ErrorCode::NotFound, "unknown task");
             };
             if entry.plan_hash != plan_hash {
-                log_task_error(
+                log_unit_error(
                     "remote-provider",
                     &hex_hash(&unit.0),
                     "plan_put_hash_mismatch",
@@ -281,14 +281,14 @@ fn reject_task(
     code: ErrorCode,
     message: String,
 ) -> AppResponse {
-    log_task_error(
+    log_unit_error(
         "remote-provider",
         &hex_hash(&unit.0),
         "task_ready_rejected",
         &message,
     );
-    let _ = app.provider.fail_task(unit, code, message.clone());
-    app.provider.discard_task(unit);
+    let _ = app.provider.fail_unit(unit, code, message.clone());
+    app.provider.discard_unit(unit);
     PlanStore::new(&app.workspace).remove_plan_dir(&unit);
     AppResponse::Rejected { code, message }
 }
@@ -309,7 +309,7 @@ mod tests {
     use crate::config::ConfigHandle;
     use crate::control::new_control_handle;
     use crate::pool::{Consumer, Provider};
-    use crate::scheduler::TaskQueue;
+    use crate::scheduler::JobQueue;
     use crate::test_support::TempDir;
     use std::path::Path;
 
@@ -321,7 +321,7 @@ mod tests {
             Arc::new(crate::workspace::Workspace::new(dir)),
             ConfigHandle::new(crate::config::ServiceConfig::default()),
             new_control_handle(),
-            Arc::new(TaskQueue::new()),
+            Arc::new(JobQueue::new()),
         )
     }
 
@@ -417,9 +417,9 @@ mod tests {
         let plan_bytes = crate::compile::plan::encode_plan(&plan).unwrap();
         let unit = UnitHash(manifest.digest().unwrap());
         let plan_hash = crate::compile::hash::hash_bytes(&plan_bytes);
-        let task_dir = context.workspace.unit_dir(&unit);
-        fs::create_dir_all(&task_dir).unwrap();
-        fs::write(task_dir.join("plan"), &plan_bytes).unwrap();
+        let staging_dir = context.workspace.work_dir(&unit);
+        fs::create_dir_all(&staging_dir).unwrap();
+        fs::write(staging_dir.join("plan"), &plan_bytes).unwrap();
 
         let request = encode_request(AppRequest::Reserve {
             consumer: PeerId::new("consumer"),
@@ -440,7 +440,7 @@ mod tests {
         // 校验推迟到分配 slot 之后：这里只接收，不解码。
         assert_eq!(response.body, AppResponse::Ack);
         assert_eq!(context.task_queue.len(), 1);
-        assert!(task_dir.exists());
+        assert!(staging_dir.exists());
     }
 
     #[test]
@@ -475,9 +475,9 @@ mod tests {
         let plan_bytes = crate::compile::plan::encode_plan(&plan).unwrap();
         let unit = UnitHash(manifest.digest().unwrap());
         let plan_hash = crate::compile::hash::hash_bytes(&plan_bytes);
-        let task_dir = context.workspace.unit_dir(&unit);
-        fs::create_dir_all(&task_dir).unwrap();
-        fs::write(task_dir.join("plan"), &plan_bytes).unwrap();
+        let staging_dir = context.workspace.work_dir(&unit);
+        fs::create_dir_all(&staging_dir).unwrap();
+        fs::write(staging_dir.join("plan"), &plan_bytes).unwrap();
 
         let request = encode_request(AppRequest::Reserve {
             consumer: PeerId::new("consumer"),
@@ -498,8 +498,8 @@ mod tests {
         assert_eq!(response.body, AppResponse::Ack);
         assert_eq!(context.task_queue.len(), 1);
         assert_eq!(
-            context.provider.task_entry(&unit).unwrap().state,
-            TaskState::Queued
+            context.provider.unit_entry(&unit).unwrap().state,
+            UnitState::Queued
         );
     }
 
@@ -525,7 +525,7 @@ mod tests {
             }
             other => panic!("expected cached, got {other:?}"),
         };
-        assert!(context.provider.task_entry(&unit).is_none());
+        assert!(context.provider.unit_entry(&unit).is_none());
         assert_eq!(context.provider.free_slots(), free_slots);
 
         let request = encode_request(AppRequest::ResultAck { lease_id });
@@ -582,7 +582,7 @@ mod tests {
         let stored = context
             .cache
             .store()
-            .put_bytes(&unit, "libdemo.rlib", b"artifact")
+            .store_bytes(&unit, "libdemo.rlib", b"artifact")
             .unwrap();
         context
             .cache
@@ -617,7 +617,7 @@ mod tests {
         let stored = context
             .cache
             .store()
-            .put_bytes(&unit, "libdemo.rlib", bytes)
+            .store_bytes(&unit, "libdemo.rlib", bytes)
             .unwrap();
         let output = ArtifactRef {
             path: "libdemo.rlib".into(),
@@ -655,7 +655,7 @@ mod tests {
             matches!(response.body, AppResponse::Granted { .. }),
             "reserve must not return cached results"
         );
-        context.provider.discard_task(cached_task);
+        context.provider.discard_unit(cached_task);
 
         // 任务完成并 Ack 之后，Status 不再拿缓存兜底。
         let ack_task = UnitHash(Hash32([6; 32]));
@@ -674,14 +674,14 @@ mod tests {
         assert_eq!(
             context
                 .provider
-                .complete_task(ack_task, vec![ack_output.clone()]),
+                .complete_unit(ack_task, vec![ack_output.clone()]),
             AppResponse::Ack
         );
 
         let request = encode_request(AppRequest::ResultAck { lease_id });
         let response = decode_response(&handle_app_payload(&request, &context).unwrap());
         assert_eq!(response.body, AppResponse::Ack);
-        assert!(context.provider.task_entry(&ack_task).is_none());
+        assert!(context.provider.unit_entry(&ack_task).is_none());
 
         let request = encode_request(AppRequest::Status { unit: ack_task });
         let response = decode_response(&handle_app_payload(&request, &context).unwrap());

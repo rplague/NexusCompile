@@ -15,7 +15,7 @@ impl<'a> PlanStore<'a> {
     }
 
     pub fn plan_dir(&self, unit: &UnitHash) -> PathBuf {
-        self.workspace.unit_dir(unit)
+        self.workspace.work_dir(unit)
     }
 
     pub fn plan_path(&self, unit: &UnitHash) -> PathBuf {
@@ -36,6 +36,6 @@ impl<'a> PlanStore<'a> {
     }
 
     pub fn remove_plan_dir(&self, unit: &UnitHash) {
-        self.workspace.remove_unit_dir(unit);
+        self.workspace.remove_work_dir(unit);
     }
 }

@@ -17,11 +17,11 @@ use nexuscompile::compile::hash::hash_bytes;
 use nexuscompile::compile::manifest::collect_manifest;
 use nexuscompile::compile::{ReviewError, review_invocation};
 use nexuscompile::compile_protocol::{ArtifactRef, Hash32, UnitHash};
-use nexuscompile::local_task_protocol::{
-    LOCAL_TASK_PROTOCOL_VERSION, LocalTaskRequest, LocalTaskRequestBody, LocalTaskResponse,
-    LocalTaskResponseBody, TASK_CHUNK_SIZE,
+use nexuscompile::unit_socket_protocol::{
+    UNIT_SOCKET_PROTOCOL_VERSION, SocketRequest, SocketRequestBody, SocketResponse,
+    SocketResponseBody, PLAN_CHUNK_SIZE,
 };
-use nexuscompile::local_task_protocol::{read_message, write_message};
+use nexuscompile::unit_socket_protocol::{read_message, write_message};
 use nexuscompile::paths;
 use nexuscompile::util::args;
 use nexuscompile::util::path::{resolve_path, safe_join};
@@ -65,13 +65,13 @@ impl From<io::Error> for WrapperError {
 }
 
 #[derive(Debug)]
-pub struct CompileOutcome {
+pub struct RustcOutcome {
     pub exit_code: i32,
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
 }
 
-impl CompileOutcome {
+impl RustcOutcome {
     fn success() -> Self {
         Self {
             exit_code: 0,
@@ -142,9 +142,9 @@ fn log_fallback(args: &[String], reason: &str) {
 fn try_remote(
     invocation: &Invocation,
     unit_out: &mut Option<UnitHash>,
-) -> Result<CompileOutcome, WrapperError> {
+) -> Result<RustcOutcome, WrapperError> {
     let cwd = env::current_dir()?;
-    let mut client = TaskSocketClient::connect(
+    let mut client = UnitSocketClient::connect(
         &paths::task_socket_path(),
         Duration::from_secs(SOCKET_TIMEOUT_SECS),
     )?;
@@ -167,12 +167,12 @@ fn try_remote(
         .ok_or(WrapperError::MissingOutDir)?;
 
     match client.lookup(unit)? {
-        LocalTaskResponseBody::Hit { artifacts } => {
-            client.download_outputs(unit, &artifacts, &out_dir)?;
+        SocketResponseBody::Hit { artifacts } => {
+            client.fetch_artifacts(unit, &artifacts, &out_dir)?;
             let _ = client.ack(unit);
-            Ok(CompileOutcome::success())
+            Ok(RustcOutcome::success())
         }
-        LocalTaskResponseBody::Miss => {
+        SocketResponseBody::Miss => {
             let plan = build_plan(&cwd, &invocation.args, &invocation.env, &manifest)
                 .map_err(WrapperError::Bundle)?;
             let plan_bytes = encode_plan(&plan).map_err(WrapperError::Bundle)?;
@@ -184,19 +184,19 @@ fn try_remote(
                 manifest.toolchain_id.clone(),
                 manifest.target.clone(),
             )?;
-            client.upload_plan(unit, &plan_bytes)?;
+            client.put_plan(unit, &plan_bytes)?;
 
             match client.ready(unit)? {
-                LocalTaskResponseBody::Done { artifacts } => {
-                    client.download_outputs(unit, &artifacts, &out_dir)?;
+                SocketResponseBody::Done { artifacts } => {
+                    client.fetch_artifacts(unit, &artifacts, &out_dir)?;
                     let _ = client.ack(unit);
-                    Ok(CompileOutcome::success())
+                    Ok(RustcOutcome::success())
                 }
-                LocalTaskResponseBody::Failed {
+                SocketResponseBody::Failed {
                     exit_code,
                     stdout,
                     stderr,
-                } => Ok(CompileOutcome {
+                } => Ok(RustcOutcome {
                     exit_code,
                     stdout,
                     stderr,
@@ -264,11 +264,11 @@ fn wait_for_extern_siblings(cwd: &Path, args: &[String]) {
     }
 }
 
-struct TaskSocketClient<S> {
+struct UnitSocketClient<S> {
     stream: S,
 }
 
-impl TaskSocketClient<UnixStream> {
+impl UnitSocketClient<UnixStream> {
     fn connect(path: &Path, timeout: Duration) -> Result<Self, WrapperError> {
         let stream = UnixStream::connect(path)?;
         stream.set_read_timeout(Some(timeout))?;
@@ -277,29 +277,29 @@ impl TaskSocketClient<UnixStream> {
     }
 }
 
-impl<S: Read + Write> TaskSocketClient<S> {
+impl<S: Read + Write> UnitSocketClient<S> {
     fn request(
         &mut self,
-        body: LocalTaskRequestBody,
-    ) -> Result<LocalTaskResponseBody, WrapperError> {
-        write_message(&mut self.stream, &LocalTaskRequest::new(body))?;
-        let response: LocalTaskResponse = read_message(&mut self.stream)?;
-        if response.v != LOCAL_TASK_PROTOCOL_VERSION {
+        body: SocketRequestBody,
+    ) -> Result<SocketResponseBody, WrapperError> {
+        write_message(&mut self.stream, &SocketRequest::new(body))?;
+        let response: SocketResponse = read_message(&mut self.stream)?;
+        if response.v != UNIT_SOCKET_PROTOCOL_VERSION {
             return Err(WrapperError::Protocol(format!(
                 "protocol version {}",
                 response.v
             )));
         }
         match response.body {
-            LocalTaskResponseBody::Error { code, message } => {
+            SocketResponseBody::Error { code, message } => {
                 Err(WrapperError::Protocol(format!("{code}: {message}")))
             }
             body => Ok(body),
         }
     }
 
-    fn lookup(&mut self, unit: UnitHash) -> Result<LocalTaskResponseBody, WrapperError> {
-        self.request(LocalTaskRequestBody::UnitLookup { unit })
+    fn lookup(&mut self, unit: UnitHash) -> Result<SocketResponseBody, WrapperError> {
+        self.request(SocketRequestBody::UnitLookup { unit })
     }
 
     fn start(
@@ -310,7 +310,7 @@ impl<S: Read + Write> TaskSocketClient<S> {
         toolchain_id: String,
         target: String,
     ) -> Result<(), WrapperError> {
-        self.expect_ack(LocalTaskRequestBody::Start {
+        self.expect_ack(SocketRequestBody::Start {
             unit,
             plan_hash,
             plan_len,
@@ -319,11 +319,11 @@ impl<S: Read + Write> TaskSocketClient<S> {
         })
     }
 
-    fn upload_plan(&mut self, unit: UnitHash, plan: &[u8]) -> Result<(), WrapperError> {
+    fn put_plan(&mut self, unit: UnitHash, plan: &[u8]) -> Result<(), WrapperError> {
         let mut offset = 0;
         while offset < plan.len() {
-            let end = (offset + TASK_CHUNK_SIZE).min(plan.len());
-            self.expect_ack(LocalTaskRequestBody::Chunk {
+            let end = (offset + PLAN_CHUNK_SIZE).min(plan.len());
+            self.expect_ack(SocketRequestBody::Chunk {
                 unit,
                 offset: offset as u64,
                 data: plan[offset..end].to_vec(),
@@ -333,24 +333,24 @@ impl<S: Read + Write> TaskSocketClient<S> {
         Ok(())
     }
 
-    fn ready(&mut self, unit: UnitHash) -> Result<LocalTaskResponseBody, WrapperError> {
-        self.request(LocalTaskRequestBody::Ready { unit })
+    fn ready(&mut self, unit: UnitHash) -> Result<SocketResponseBody, WrapperError> {
+        self.request(SocketRequestBody::Ready { unit })
     }
 
     fn ack(&mut self, unit: UnitHash) -> Result<(), WrapperError> {
-        self.expect_ack(LocalTaskRequestBody::Ack { unit })
+        self.expect_ack(SocketRequestBody::Ack { unit })
     }
 
-    fn expect_ack(&mut self, body: LocalTaskRequestBody) -> Result<(), WrapperError> {
+    fn expect_ack(&mut self, body: SocketRequestBody) -> Result<(), WrapperError> {
         match self.request(body)? {
-            LocalTaskResponseBody::Ack => Ok(()),
+            SocketResponseBody::Ack => Ok(()),
             other => Err(WrapperError::Protocol(format!(
                 "expected ack, got {other:?}"
             ))),
         }
     }
 
-    fn download_outputs(
+    fn fetch_artifacts(
         &mut self,
         unit: UnitHash,
         artifacts: &[ArtifactRef],
@@ -358,13 +358,13 @@ impl<S: Read + Write> TaskSocketClient<S> {
     ) -> Result<(), WrapperError> {
         let mut stager = ArtifactStager::new(out_dir, unit)?;
         for artifact in artifacts {
-            let data = self.download_artifact(unit, artifact)?;
+            let data = self.fetch_artifact(unit, artifact)?;
             stager.stage(artifact, data)?;
         }
         stager.commit(unit)
     }
 
-    fn download_artifact(
+    fn fetch_artifact(
         &mut self,
         unit: UnitHash,
         artifact: &ArtifactRef,
@@ -372,14 +372,14 @@ impl<S: Read + Write> TaskSocketClient<S> {
         let mut data = Vec::with_capacity(artifact.size.min(usize::MAX as u64) as usize);
         let mut offset = 0u64;
         while offset < artifact.size {
-            let len = ((artifact.size - offset).min(TASK_CHUNK_SIZE as u64)) as u32;
-            match self.request(LocalTaskRequestBody::Artifact {
+            let len = ((artifact.size - offset).min(PLAN_CHUNK_SIZE as u64)) as u32;
+            match self.request(SocketRequestBody::Artifact {
                 unit,
                 path: artifact.path.clone(),
                 offset,
                 len,
             })? {
-                LocalTaskResponseBody::Chunk {
+                SocketResponseBody::Chunk {
                     data: chunk,
                     offset: chunk_offset,
                     ..
@@ -465,7 +465,7 @@ impl Drop for ArtifactStager {
     }
 }
 
-fn replay(outcome: CompileOutcome) -> ! {
+fn replay(outcome: RustcOutcome) -> ! {
     let _ = io::stdout().write_all(&outcome.stdout);
     let _ = io::stdout().flush();
     let _ = io::stderr().write_all(&outcome.stderr);
@@ -503,18 +503,18 @@ fn run_rustc(invocation: &Invocation, unit: Option<UnitHash>) -> ! {
         }
     };
     if status.success() {
-        upload_unit_artifacts(invocation, started, unit);
+        put_unit_artifacts(invocation, started, unit);
     }
     std::process::exit(status.code().unwrap_or(1));
 }
 
-struct UploadTarget {
+struct ArtifactTarget {
     out_dir: PathBuf,
     prefix: String,
 }
 
 /// The artifacts of this invocation that can be inputs elsewhere.
-fn upload_target(args: &[String]) -> Option<UploadTarget> {
+fn artifact_target(args: &[String]) -> Option<ArtifactTarget> {
     let crate_type = args::value(args, "--crate-type")?;
     let recyclable = crate_type
         .split(',')
@@ -534,7 +534,7 @@ fn upload_target(args: &[String]) -> Option<UploadTarget> {
         Some(suffix) => format!("lib{name}{suffix}"),
         None => format!("lib{name}-"),
     };
-    Some(UploadTarget { out_dir, prefix })
+    Some(ArtifactTarget { out_dir, prefix })
 }
 
 fn extra_filename(args: &[String]) -> Option<String> {
@@ -593,8 +593,8 @@ fn harvest_artifacts(out_dir: &Path, prefix: &str, since: SystemTime) -> Vec<Pat
 
 /// Move this invocation's artifacts into the local cache, then mark them with
 /// the unit that produced them.
-fn upload_unit_artifacts(invocation: &Invocation, started: SystemTime, unit: Option<UnitHash>) {
-    let Some(target) = upload_target(&invocation.args) else {
+fn put_unit_artifacts(invocation: &Invocation, started: SystemTime, unit: Option<UnitHash>) {
+    let Some(target) = artifact_target(&invocation.args) else {
         return;
     };
     let files = harvest_artifacts(&target.out_dir, &target.prefix, started);
@@ -602,7 +602,7 @@ fn upload_unit_artifacts(invocation: &Invocation, started: SystemTime, unit: Opt
         return;
     }
     let Ok(mut client) =
-        TaskSocketClient::connect(&paths::task_socket_path(), Duration::from_secs(30))
+        UnitSocketClient::connect(&paths::task_socket_path(), Duration::from_secs(30))
     else {
         return;
     };
@@ -622,7 +622,7 @@ fn upload_unit_artifacts(invocation: &Invocation, started: SystemTime, unit: Opt
         let mode = fs::metadata(&file)
             .map(|meta| meta.permissions().mode() & 0o777)
             .unwrap_or(0o644);
-        if upload_artifact(&mut client, unit, &name, mode, &data).is_ok() {
+        if put_artifact(&mut client, unit, &name, mode, &data).is_ok() {
             let _ = write_marker(&file, unit);
         }
     }
@@ -642,8 +642,8 @@ fn current_unit(invocation: &Invocation) -> Option<UnitHash> {
     manifest.digest().ok().map(UnitHash)
 }
 
-fn upload_artifact(
-    client: &mut TaskSocketClient<UnixStream>,
+fn put_artifact(
+    client: &mut UnitSocketClient<UnixStream>,
     unit: UnitHash,
     path: &str,
     mode: u32,
@@ -651,9 +651,9 @@ fn upload_artifact(
 ) -> Result<(), WrapperError> {
     let mut offset = 0;
     loop {
-        let end = (offset + TASK_CHUNK_SIZE).min(data.len());
+        let end = (offset + PLAN_CHUNK_SIZE).min(data.len());
         let done = end == data.len();
-        client.request(LocalTaskRequestBody::UnitUpload {
+        client.request(SocketRequestBody::UnitUpload {
             unit,
             path: path.to_string(),
             offset: offset as u64,
@@ -720,11 +720,11 @@ mod tests {
         expect_ack: bool,
     ) -> thread::JoinHandle<()> {
         thread::spawn(move || {
-            let request: LocalTaskRequest = read_message(&mut server).unwrap();
-            assert!(matches!(request.body, LocalTaskRequestBody::Artifact { .. }));
+            let request: SocketRequest = read_message(&mut server).unwrap();
+            assert!(matches!(request.body, SocketRequestBody::Artifact { .. }));
             write_message(
                 &mut server,
-                &LocalTaskResponse::new(LocalTaskResponseBody::Chunk {
+                &SocketResponse::new(SocketResponseBody::Chunk {
                     unit: UnitHash(Hash32([1; 32])),
                     path: output.path.clone(),
                     offset: 0,
@@ -734,11 +734,11 @@ mod tests {
             .unwrap();
 
             if expect_ack {
-                let request: LocalTaskRequest = read_message(&mut server).unwrap();
-                assert!(matches!(request.body, LocalTaskRequestBody::Ack { .. }));
+                let request: SocketRequest = read_message(&mut server).unwrap();
+                assert!(matches!(request.body, SocketRequestBody::Ack { .. }));
                 write_message(
                     &mut server,
-                    &LocalTaskResponse::new(LocalTaskResponseBody::Ack),
+                    &SocketResponse::new(SocketResponseBody::Ack),
                 )
                 .unwrap();
             }
@@ -753,9 +753,9 @@ mod tests {
         let (client, server) = UnixStream::pair().unwrap();
         let server = serve_hit(server, output.clone(), data.clone(), true);
 
-        let mut client = TaskSocketClient { stream: client };
+        let mut client = UnitSocketClient { stream: client };
         client
-            .download_outputs(UnitHash(Hash32([1; 32])), &[output], &dir)
+            .fetch_artifacts(UnitHash(Hash32([1; 32])), &[output], &dir)
             .unwrap();
         client.ack(UnitHash(Hash32([1; 32]))).unwrap();
         server.join().unwrap();
@@ -771,9 +771,9 @@ mod tests {
         let (client, server) = UnixStream::pair().unwrap();
         let server = serve_hit(server, output.clone(), data, false);
 
-        let mut client = TaskSocketClient { stream: client };
+        let mut client = UnitSocketClient { stream: client };
         let error = client
-            .download_outputs(UnitHash(Hash32([2; 32])), &[output], &dir)
+            .fetch_artifacts(UnitHash(Hash32([2; 32])), &[output], &dir)
             .unwrap_err();
         server.join().unwrap();
 
@@ -789,9 +789,9 @@ mod tests {
         let (client, server) = UnixStream::pair().unwrap();
         let server = serve_hit(server, output.clone(), vec![b'x'; data.len()], false);
 
-        let mut client = TaskSocketClient { stream: client };
+        let mut client = UnitSocketClient { stream: client };
         let error = client
-            .download_outputs(UnitHash(Hash32([3; 32])), &[output], &dir)
+            .fetch_artifacts(UnitHash(Hash32([3; 32])), &[output], &dir)
             .unwrap_err();
         server.join().unwrap();
 
@@ -802,24 +802,24 @@ mod tests {
     fn task_client_upload_sends_start_and_chunks() {
         let (client, mut server) = UnixStream::pair().unwrap();
         let server = thread::spawn(move || {
-            let request: LocalTaskRequest = read_message(&mut server).unwrap();
-            assert!(matches!(request.body, LocalTaskRequestBody::Start { .. }));
+            let request: SocketRequest = read_message(&mut server).unwrap();
+            assert!(matches!(request.body, SocketRequestBody::Start { .. }));
             write_message(
                 &mut server,
-                &LocalTaskResponse::new(LocalTaskResponseBody::Ack),
+                &SocketResponse::new(SocketResponseBody::Ack),
             )
             .unwrap();
 
-            let request: LocalTaskRequest = read_message(&mut server).unwrap();
-            assert!(matches!(request.body, LocalTaskRequestBody::Chunk { .. }));
+            let request: SocketRequest = read_message(&mut server).unwrap();
+            assert!(matches!(request.body, SocketRequestBody::Chunk { .. }));
             write_message(
                 &mut server,
-                &LocalTaskResponse::new(LocalTaskResponseBody::Ack),
+                &SocketResponse::new(SocketResponseBody::Ack),
             )
             .unwrap();
         });
 
-        let mut client = TaskSocketClient { stream: client };
+        let mut client = UnitSocketClient { stream: client };
         client
             .start(
                 UnitHash(Hash32([4; 32])),
@@ -829,7 +829,7 @@ mod tests {
                 String::new(),
             )
             .unwrap();
-        client.upload_plan(UnitHash(Hash32([4; 32])), b"abc").unwrap();
+        client.put_plan(UnitHash(Hash32([4; 32])), b"abc").unwrap();
         server.join().unwrap();
     }
 
@@ -837,16 +837,16 @@ mod tests {
     fn task_client_lookup_reports_protocol_error() {
         let (client, mut server) = UnixStream::pair().unwrap();
         let server = thread::spawn(move || {
-            let request: LocalTaskRequest = read_message(&mut server).unwrap();
-            assert!(matches!(request.body, LocalTaskRequestBody::UnitLookup { .. }));
+            let request: SocketRequest = read_message(&mut server).unwrap();
+            assert!(matches!(request.body, SocketRequestBody::UnitLookup { .. }));
             write_message(
                 &mut server,
-                &LocalTaskResponse::error("unavailable", "offline"),
+                &SocketResponse::error("unavailable", "offline"),
             )
             .unwrap();
         });
 
-        let mut client = TaskSocketClient { stream: client };
+        let mut client = UnitSocketClient { stream: client };
         let error = client.lookup(UnitHash(Hash32([7; 32]))).unwrap_err();
         server.join().unwrap();
         assert!(matches!(error, WrapperError::Protocol(_)));

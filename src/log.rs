@@ -202,7 +202,7 @@ pub fn log_compile_failure(
     manifest: Option<&ActionManifest>,
     plan_hash: Option<&Hash32>,
     plan_size: Option<u64>,
-    bundle_file_count: Option<usize>,
+    inline_file_count: Option<usize>,
 ) {
     let out_dir = crate::util::args::value(args, "--out-dir").unwrap_or_default();
     LogStruct::new(
@@ -219,13 +219,13 @@ pub fn log_compile_failure(
     log_rustc_version(source, task, rustc);
     log_env(source, task, env);
     log_args(source, task, args);
-    log_bundle(
+    log_plan(
         source,
         task,
         manifest,
         plan_hash,
         plan_size,
-        bundle_file_count,
+        inline_file_count,
     );
     log_externs(source, task, args, manifest);
     log_search_paths(source, task, args);
@@ -283,13 +283,13 @@ fn log_args(source: &str, task: &str, args: &[String]) {
     }
 }
 
-fn log_bundle(
+fn log_plan(
     source: &str,
     task: &str,
     manifest: Option<&ActionManifest>,
     plan_hash: Option<&Hash32>,
     plan_size: Option<u64>,
-    bundle_file_count: Option<usize>,
+    inline_file_count: Option<usize>,
 ) {
     let manifest_digest = manifest
         .and_then(|manifest| manifest.digest().ok())
@@ -309,7 +309,7 @@ fn log_bundle(
             plan_size
                 .map(|value| value.to_string())
                 .unwrap_or_else(|| "not_available".to_string()),
-            bundle_file_count
+            inline_file_count
                 .map(|value| value.to_string())
                 .unwrap_or_else(|| "not_available".to_string())
         ),
@@ -369,7 +369,7 @@ fn log_search_paths(source: &str, task: &str, args: &[String]) {
 }
 
 /// Log a local/remote task-level error that is not a rustc invocation.
-pub fn log_task_error(source: &str, task: &str, code: &str, message: &str) {
+pub fn log_unit_error(source: &str, task: &str, code: &str, message: &str) {
     LogStruct::new(
         LogLevel::Error,
         "unit 失败",

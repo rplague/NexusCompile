@@ -32,13 +32,13 @@ pub struct UnitRecord {
 }
 
 #[derive(Debug, Clone)]
-struct UnitEntry {
+struct CacheEntry {
     unit: UnitHash,
     artifacts: Vec<ArtifactRef>,
     expires_at: Instant,
 }
 
-impl UnitEntry {
+impl CacheEntry {
     fn bytes(&self) -> u64 {
         self.artifacts.iter().map(|artifact| artifact.size).sum()
     }
@@ -46,12 +46,12 @@ impl UnitEntry {
 
 #[derive(Debug, Default)]
 struct Inner {
-    units: HashMap<UnitHash, UnitEntry>,
+    units: HashMap<UnitHash, CacheEntry>,
     total_bytes: u64,
 }
 
 impl Inner {
-    fn add_entry(&mut self, entry: UnitEntry) {
+    fn add_entry(&mut self, entry: CacheEntry) {
         self.total_bytes = self.total_bytes.saturating_add(entry.bytes());
         self.units.insert(entry.unit, entry);
     }
@@ -71,7 +71,7 @@ impl UnitCache {
         let root = absolute_path(root.into())?;
         let store = UnitStore::new(root.clone());
         fs::create_dir_all(root.join("index"))?;
-        fs::create_dir_all(store.units_dir())?;
+        fs::create_dir_all(store.artifacts_dir())?;
         store.clean_tmp()?;
 
         let mut inner = Inner::default();
@@ -107,7 +107,7 @@ impl UnitCache {
                 continue;
             }
 
-            inner.add_entry(UnitEntry {
+            inner.add_entry(CacheEntry {
                 unit: record.unit,
                 artifacts: record.artifacts,
                 expires_at: Instant::now() + UNIT_TTL,
@@ -238,7 +238,7 @@ impl UnitCache {
         if inner.units.contains_key(&unit) {
             return Ok(true);
         }
-        inner.add_entry(UnitEntry {
+        inner.add_entry(CacheEntry {
             unit,
             artifacts,
             expires_at: Instant::now() + UNIT_TTL,
@@ -285,7 +285,7 @@ impl UnitCache {
                 inner.total_bytes = inner.total_bytes.saturating_add(artifact.size);
                 inner.units.insert(
                     unit,
-                    UnitEntry {
+                    CacheEntry {
                         unit,
                         artifacts: vec![artifact],
                         expires_at: now,
@@ -327,7 +327,7 @@ impl UnitCache {
             if safe_relative(&relative).is_none() {
                 continue;
             }
-            let stored = self.store.put_file(unit, &relative, path)?;
+            let stored = self.store.store_file(unit, &relative, path)?;
             artifacts.push(ArtifactRef {
                 path: relative,
                 size: stored.size,
@@ -379,7 +379,7 @@ impl UnitCache {
             .join(format!("{}.cbor", hex_hash(&unit.0)))
     }
 
-    fn remove_entry_locked(&self, inner: &mut Inner, unit: &UnitHash) -> Option<UnitEntry> {
+    fn remove_entry_locked(&self, inner: &mut Inner, unit: &UnitHash) -> Option<CacheEntry> {
         let entry = inner.units.remove(unit)?;
         inner.total_bytes = inner.total_bytes.saturating_sub(entry.bytes());
         let _ = fs::remove_file(self.record_path(unit));
@@ -520,7 +520,7 @@ mod tests {
         let artifacts = cache.lookup(&unit).unwrap();
         assert_eq!(artifacts.len(), 1);
 
-        fs::remove_dir_all(cache.store().unit_dir(&unit)).unwrap();
+        fs::remove_dir_all(cache.store().artifact_dir(&unit)).unwrap();
 
         assert!(cache.lookup(&unit).is_none());
         assert!(cache.lookup(&unit).is_none());
@@ -532,7 +532,7 @@ mod tests {
         let cache = cache(&root, 10 * 1024 * 1024);
         let unit = UnitHash(Hash32([7; 32]));
 
-        let stored = cache.store().put_bytes(&unit, "libdemo.rlib", b"one").unwrap();
+        let stored = cache.store().store_bytes(&unit, "libdemo.rlib", b"one").unwrap();
         cache
             .record_artifact(
                 unit,
@@ -546,7 +546,7 @@ mod tests {
             .unwrap();
         assert_eq!(cache.lookup(&unit).unwrap().len(), 1);
 
-        let stored = cache.store().put_bytes(&unit, "libdemo.rmeta", b"two").unwrap();
+        let stored = cache.store().store_bytes(&unit, "libdemo.rmeta", b"two").unwrap();
         cache
             .record_artifact(
                 unit,

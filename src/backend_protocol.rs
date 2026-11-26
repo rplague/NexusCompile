@@ -24,12 +24,12 @@ pub const MAX_FRAME: usize = 32 << 20;
 
 /// Structured error.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SidecarError {
+pub struct BackendError {
     pub code: String,
     pub message: String,
 }
 
-impl SidecarError {
+impl BackendError {
     pub fn new(code: impl Into<String>, message: impl Into<String>) -> Self {
         Self {
             code: code.into(),
@@ -38,13 +38,13 @@ impl SidecarError {
     }
 }
 
-impl fmt::Display for SidecarError {
+impl fmt::Display for BackendError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}: {}", self.code, self.message)
     }
 }
 
-impl std::error::Error for SidecarError {}
+impl std::error::Error for BackendError {}
 
 /// Serde default for optional boolean fields that default to `true`.
 fn default_true() -> bool {
@@ -63,7 +63,7 @@ pub enum Message {
     Request {
         id: Uuid,
         service: String,
-        #[serde(with = "crate::protocol::wire::bytes_or_seq")]
+        #[serde(with = "crate::backend_protocol::wire::bytes_or_seq")]
         payload: Vec<u8>,
     },
     /// Correlated reply (service response / control result, both directions).
@@ -73,11 +73,11 @@ pub enum Message {
         #[serde(
             default,
             skip_serializing_if = "Option::is_none",
-            with = "crate::protocol::wire::bytes_or_seq_opt"
+            with = "crate::backend_protocol::wire::bytes_or_seq_opt"
         )]
         result: Option<Vec<u8>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        error: Option<SidecarError>,
+        error: Option<BackendError>,
     },
     ListServices {
         id: Uuid,
@@ -124,7 +124,7 @@ pub enum Message {
         #[serde(
             default,
             skip_serializing_if = "Option::is_none",
-            with = "crate::protocol::wire::bytes_or_seq_opt"
+            with = "crate::backend_protocol::wire::bytes_or_seq_opt"
         )]
         value: Option<Vec<u8>>,
         #[serde(default)]
@@ -142,14 +142,14 @@ pub enum Message {
     ServiceRequest {
         id: Uuid,
         service: String,
-        #[serde(with = "crate::protocol::wire::bytes_or_seq")]
+        #[serde(with = "crate::backend_protocol::wire::bytes_or_seq")]
         payload: Vec<u8>,
     },
     ServiceRequestTo {
         id: Uuid,
         service: String,
         peer: String,
-        #[serde(with = "crate::protocol::wire::bytes_or_seq")]
+        #[serde(with = "crate::backend_protocol::wire::bytes_or_seq")]
         payload: Vec<u8>,
     },
 }
@@ -229,7 +229,7 @@ pub struct WhoamiInfo {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QueryKeyResult {
     pub key: String,
-    #[serde(default, with = "crate::protocol::wire::bytes_or_seq_opt")]
+    #[serde(default, with = "crate::backend_protocol::wire::bytes_or_seq_opt")]
     pub value: Option<Vec<u8>>,
     #[serde(default)]
     pub providers: Vec<String>,
@@ -271,8 +271,8 @@ pub struct AddKeyResult {
 }
 
 /// Decode `reply.result` CBOR bytes.
-pub fn decode_result<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, SidecarError> {
-    ciborium::de::from_reader(bytes).map_err(|e| SidecarError::new("decode_error", e.to_string()))
+pub fn decode_result<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, BackendError> {
+    ciborium::de::from_reader(bytes).map_err(|e| BackendError::new("decode_error", e.to_string()))
 }
 
 /// Frame encode/decode error.
@@ -486,7 +486,7 @@ mod tests {
             id,
             ok: false,
             result: None,
-            error: Some(SidecarError::new("timeout", "too slow")),
+            error: Some(BackendError::new("timeout", "too slow")),
         });
         round_trip(Message::Hello {
             version: PROTOCOL_VERSION,

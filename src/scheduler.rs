@@ -8,57 +8,57 @@ use tokio::sync::{Notify, oneshot, watch};
 use tokio::task::JoinSet;
 use tokio::time::sleep;
 
-use crate::compile::plan::TaskJob;
-use crate::compile::{TaskError, TaskResult};
+use crate::compile::plan::UnitJob;
+use crate::compile::{JobError, JobResult};
 use crate::compile_protocol::{ErrorCode, LeaseId, UnitHash};
 use crate::remote::{Coordinator, LocalAdmission};
 
 /// Where a queued task came from.
-pub enum TaskOrigin {
+pub enum JobOrigin {
     Local,
     Remote { unit: UnitHash, lease_id: LeaseId },
 }
 
 /// How the scheduler returns a result.
-pub enum TaskReply {
-    Local(oneshot::Sender<Result<TaskResult, TaskError>>),
+pub enum JobReply {
+    Local(oneshot::Sender<Result<JobResult, JobError>>),
     Remote,
 }
 
 /// One task waiting in the shared FIFO queue.
-pub struct QueuedTask {
-    pub job: TaskJob,
-    pub origin: TaskOrigin,
-    pub reply: TaskReply,
+pub struct QueuedJob {
+    pub job: UnitJob,
+    pub origin: JobOrigin,
+    pub reply: JobReply,
     pub rustc: Option<String>,
 }
 
 /// One ordered queue shared by local and remote task ingress.
-pub struct TaskQueue {
-    tasks: Mutex<VecDeque<QueuedTask>>,
+pub struct JobQueue {
+    jobs: Mutex<VecDeque<QueuedJob>>,
     notify: Notify,
 }
 
-impl Default for TaskQueue {
+impl Default for JobQueue {
     fn default() -> Self {
         Self {
-            tasks: Mutex::new(VecDeque::new()),
+            jobs: Mutex::new(VecDeque::new()),
             notify: Notify::new(),
         }
     }
 }
 
-impl TaskQueue {
+impl JobQueue {
     pub fn new() -> Self {
         Self::default()
     }
 
-    pub fn push_back(&self, task: QueuedTask) {
+    pub fn push_back(&self, task: QueuedJob) {
         self.lock().push_back(task);
         self.notify.notify_one();
     }
 
-    pub fn pop_front(&self) -> Option<QueuedTask> {
+    pub fn pop_front(&self) -> Option<QueuedJob> {
         self.lock().pop_front()
     }
 
@@ -74,7 +74,7 @@ impl TaskQueue {
         self.lock().iter().any(|task| {
             matches!(
                 &task.origin,
-                TaskOrigin::Remote {
+                JobOrigin::Remote {
                     unit: queued_task,
                     lease_id: queued_lease,
                 } if *queued_task == unit && *queued_lease == lease_id
@@ -90,19 +90,19 @@ impl TaskQueue {
         self.lock().is_empty()
     }
 
-    fn lock(&self) -> MutexGuard<'_, VecDeque<QueuedTask>> {
-        self.tasks.lock().unwrap_or_else(|error| error.into_inner())
+    fn lock(&self) -> MutexGuard<'_, VecDeque<QueuedJob>> {
+        self.jobs.lock().unwrap_or_else(|error| error.into_inner())
     }
 }
 
 /// Single scheduler loop for the shared task queue.
-pub struct TaskScheduler {
-    queue: Arc<TaskQueue>,
+pub struct JobScheduler {
+    queue: Arc<JobQueue>,
     coordinator: Arc<Coordinator>,
 }
 
-impl TaskScheduler {
-    pub fn new(queue: Arc<TaskQueue>, coordinator: Arc<Coordinator>) -> Self {
+impl JobScheduler {
+    pub fn new(queue: Arc<JobQueue>, coordinator: Arc<Coordinator>) -> Self {
         Self { queue, coordinator }
     }
 
@@ -136,8 +136,8 @@ impl TaskScheduler {
     }
 
     /// 返回 `true` 表示已派出或已给出最终答复；`false` 表示已放回队列。
-    fn dispatch(self: Arc<Self>, task: QueuedTask, jobs: &mut JoinSet<()>) -> bool {
-        if matches!(&task.origin, TaskOrigin::Local) {
+    fn dispatch(self: Arc<Self>, task: QueuedJob, jobs: &mut JoinSet<()>) -> bool {
+        if matches!(&task.origin, JobOrigin::Local) {
             self.dispatch_local(task, jobs)
         } else {
             self.dispatch_remote(task, jobs);
@@ -145,15 +145,15 @@ impl TaskScheduler {
         }
     }
 
-    fn dispatch_local(self: Arc<Self>, task: QueuedTask, jobs: &mut JoinSet<()>) -> bool {
-        let QueuedTask { job, reply, .. } = task;
-        let TaskReply::Local(reply) = reply else {
+    fn dispatch_local(self: Arc<Self>, task: QueuedJob, jobs: &mut JoinSet<()>) -> bool {
+        let QueuedJob { job, reply, .. } = task;
+        let JobReply::Local(reply) = reply else {
             return true;
         };
 
         let Some(rustc) = self.coordinator.local_rustc(&job) else {
             // 本机没有这个工具链：直接交给 wrapper 走真 rustc。
-            let _ = reply.send(Err(TaskError::new(
+            let _ = reply.send(Err(JobError::new(
                 "toolchain_missing",
                 "requested toolchain is not available locally",
             )));
@@ -172,10 +172,10 @@ impl TaskScheduler {
         let providers = self.coordinator.remote_candidates(&job);
         if providers.is_empty() {
             // 本地池满、远端也没有：放回队尾，等 100ms。
-            self.queue.push_back(QueuedTask {
+            self.queue.push_back(QueuedJob {
                 job,
-                origin: TaskOrigin::Local,
-                reply: TaskReply::Local(reply),
+                origin: JobOrigin::Local,
+                reply: JobReply::Local(reply),
                 rustc: None,
             });
             return false;
@@ -191,10 +191,10 @@ impl TaskScheduler {
                 Some(Err(_)) | None => {
                     // 发送后被拒：放回队尾并等待。
                     sleep(Duration::from_millis(100)).await;
-                    queue.push_back(QueuedTask {
+                    queue.push_back(QueuedJob {
                         job,
-                        origin: TaskOrigin::Local,
-                        reply: TaskReply::Local(reply),
+                        origin: JobOrigin::Local,
+                        reply: JobReply::Local(reply),
                         rustc: None,
                     });
                 }
@@ -203,10 +203,10 @@ impl TaskScheduler {
         true
     }
 
-    fn dispatch_remote(self: Arc<Self>, task: QueuedTask, jobs: &mut JoinSet<()>) {
-        let QueuedTask {
+    fn dispatch_remote(self: Arc<Self>, task: QueuedJob, jobs: &mut JoinSet<()>) {
+        let QueuedJob {
             job,
-            origin: TaskOrigin::Remote { unit, lease_id },
+            origin: JobOrigin::Remote { unit, lease_id },
             rustc,
             ..
         } = task
@@ -214,8 +214,8 @@ impl TaskScheduler {
             return;
         };
 
-        if !self.coordinator.task_is_queued(unit, lease_id) {
-            self.coordinator.fail_remote_queued(
+        if !self.coordinator.unit_is_queued(unit, lease_id) {
+            self.coordinator.fail_queued_unit(
                 unit,
                 ErrorCode::InvalidState,
                 "remote task is not queued",
@@ -224,7 +224,7 @@ impl TaskScheduler {
         }
 
         let Some(rustc) = rustc.or_else(|| self.coordinator.local_rustc(&job)) else {
-            self.coordinator.fail_remote_queued(
+            self.coordinator.fail_queued_unit(
                 unit,
                 ErrorCode::Rejected,
                 "toolchain unavailable",
@@ -242,7 +242,7 @@ impl TaskScheduler {
                     let _ = handle.await;
                 }
                 Err(_) => {
-                    coordinator.fail_remote_queued(
+                    coordinator.fail_queued_unit(
                         unit,
                         ErrorCode::Busy,
                         "local capacity unavailable",
@@ -252,15 +252,15 @@ impl TaskScheduler {
         });
     }
 
-    fn fail_queued_on_shutdown(&self, task: QueuedTask) {
+    fn fail_queued_on_shutdown(&self, task: QueuedJob) {
         match task.origin {
-            TaskOrigin::Local => {
-                if let TaskReply::Local(reply) = task.reply {
-                    let _ = reply.send(Err(TaskError::new("shutdown", "task scheduler stopped")));
+            JobOrigin::Local => {
+                if let JobReply::Local(reply) = task.reply {
+                    let _ = reply.send(Err(JobError::new("shutdown", "task scheduler stopped")));
                 }
             }
-            TaskOrigin::Remote { unit, .. } => {
-                self.coordinator.fail_remote_queued(
+            JobOrigin::Remote { unit, .. } => {
+                self.coordinator.fail_queued_unit(
                     unit,
                     ErrorCode::Internal,
                     "scheduler shutdown",

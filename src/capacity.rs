@@ -104,7 +104,7 @@ impl CapacitySource for FixedSource {
 /// Calculate stable total capacity and current free capacity from a usage cap.
 ///
 /// `free_slots` is resource headroom under `max_usage_percent`; it deliberately
-/// does not subtract active tasks because `/proc` usage already includes them.
+/// does not subtract active units because `/proc` usage already includes them.
 pub fn calculate_capacity(
     sample: &CapacitySample,
     queue_len: u32,

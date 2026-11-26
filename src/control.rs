@@ -9,7 +9,7 @@ use std::sync::{Arc, RwLock};
 use async_trait::async_trait;
 
 use crate::compile_protocol::{AppRequest, AppResponse, Envelope, PeerId};
-use crate::protocol::{SidecarError, WhoamiInfo};
+use crate::backend_protocol::{BackendError, WhoamiInfo};
 
 /// Domain-level operations this backend needs from the local NexusNet node.
 #[async_trait]
@@ -20,13 +20,13 @@ pub trait ControlPlane: Send + Sync {
         service: &str,
         peer: &str,
         payload: Vec<u8>,
-    ) -> Result<Vec<u8>, SidecarError>;
+    ) -> Result<Vec<u8>, BackendError>;
 
     /// Query this node's identity.
-    async fn whoami(&self) -> Result<WhoamiInfo, SidecarError>;
+    async fn whoami(&self) -> Result<WhoamiInfo, BackendError>;
 
     /// Discover providers for a service via NexusNet.
-    async fn discover_providers(&self, service: &str) -> Result<Vec<String>, SidecarError>;
+    async fn discover_providers(&self, service: &str) -> Result<Vec<String>, BackendError>;
 }
 
 #[async_trait]
@@ -36,15 +36,15 @@ impl ControlPlane for crate::connection::BackendClient {
         service: &str,
         peer: &str,
         payload: Vec<u8>,
-    ) -> Result<Vec<u8>, SidecarError> {
+    ) -> Result<Vec<u8>, BackendError> {
         crate::connection::BackendClient::service_request_to(self, service, peer, payload).await
     }
 
-    async fn whoami(&self) -> Result<WhoamiInfo, SidecarError> {
+    async fn whoami(&self) -> Result<WhoamiInfo, BackendError> {
         crate::connection::BackendClient::whoami(self).await
     }
 
-    async fn discover_providers(&self, service: &str) -> Result<Vec<String>, SidecarError> {
+    async fn discover_providers(&self, service: &str) -> Result<Vec<String>, BackendError> {
         crate::connection::BackendClient::discover_providers(self, service).await
     }
 }
@@ -78,9 +78,9 @@ pub fn clear_if(handle: &ControlHandle, expected: &Arc<dyn ControlPlane>) {
 }
 
 /// Discover providers for a service through the current node connection.
-pub async fn discover(handle: &ControlHandle, service: &str) -> Result<Vec<String>, SidecarError> {
+pub async fn discover(handle: &ControlHandle, service: &str) -> Result<Vec<String>, BackendError> {
     let control = current(handle)
-        .ok_or_else(|| SidecarError::new("not_connected", "NexusNet sidecar is not connected"))?;
+        .ok_or_else(|| BackendError::new("not_connected", "NexusNet sidecar is not connected"))?;
     control.discover_providers(service).await
 }
 
@@ -90,20 +90,20 @@ pub async fn send(
     service_name: &str,
     peer: &PeerId,
     request: AppRequest,
-) -> Result<AppResponse, SidecarError> {
+) -> Result<AppResponse, BackendError> {
     let control = current(handle)
-        .ok_or_else(|| SidecarError::new("not_connected", "NexusNet sidecar is not connected"))?;
+        .ok_or_else(|| BackendError::new("not_connected", "NexusNet sidecar is not connected"))?;
 
     let mut payload = Vec::new();
     ciborium::ser::into_writer(&Envelope::new(request), &mut payload)
-        .map_err(|e| SidecarError::new("encode_error", e.to_string()))?;
+        .map_err(|e| BackendError::new("encode_error", e.to_string()))?;
 
     let response = control
         .service_request_to(service_name, peer.as_str(), payload)
         .await?;
 
     let envelope: Envelope<AppResponse> = ciborium::de::from_reader(response.as_slice())
-        .map_err(|e| SidecarError::new("decode_error", e.to_string()))?;
+        .map_err(|e| BackendError::new("decode_error", e.to_string()))?;
     Ok(envelope.body)
 }
 

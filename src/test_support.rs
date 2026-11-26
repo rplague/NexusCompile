@@ -11,7 +11,7 @@ use async_trait::async_trait;
 
 use crate::compile_protocol::{AppRequest, AppResponse, Envelope, PeerId};
 use crate::control::ControlPlane;
-use crate::protocol::{SidecarError, WhoamiInfo};
+use crate::backend_protocol::{BackendError, WhoamiInfo};
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(0);
 
@@ -55,11 +55,11 @@ impl Drop for TempDir {
 
 pub struct MockControl {
     sent: Mutex<Vec<(PeerId, AppRequest)>>,
-    responses: Mutex<VecDeque<Result<AppResponse, SidecarError>>>,
+    responses: Mutex<VecDeque<Result<AppResponse, BackendError>>>,
 }
 
 impl MockControl {
-    pub fn new(responses: Vec<Result<AppResponse, SidecarError>>) -> Self {
+    pub fn new(responses: Vec<Result<AppResponse, BackendError>>) -> Self {
         Self {
             sent: Mutex::new(Vec::new()),
             responses: Mutex::new(responses.into()),
@@ -78,9 +78,9 @@ impl ControlPlane for MockControl {
         _service: &str,
         peer: &str,
         payload: Vec<u8>,
-    ) -> Result<Vec<u8>, SidecarError> {
+    ) -> Result<Vec<u8>, BackendError> {
         let envelope: Envelope<AppRequest> = ciborium::de::from_reader(payload.as_slice())
-            .map_err(|e| SidecarError::new("decode_error", e.to_string()))?;
+            .map_err(|e| BackendError::new("decode_error", e.to_string()))?;
         self.sent
             .lock()
             .unwrap()
@@ -93,11 +93,11 @@ impl ControlPlane for MockControl {
             .unwrap_or(Ok(AppResponse::Ack))?;
         let mut bytes = Vec::new();
         ciborium::ser::into_writer(&Envelope::new(response), &mut bytes)
-            .map_err(|e| SidecarError::new("encode_error", e.to_string()))?;
+            .map_err(|e| BackendError::new("encode_error", e.to_string()))?;
         Ok(bytes)
     }
 
-    async fn whoami(&self) -> Result<WhoamiInfo, SidecarError> {
+    async fn whoami(&self) -> Result<WhoamiInfo, BackendError> {
         Ok(WhoamiInfo {
             peer_id: "mock".into(),
             name: String::new(),
@@ -105,7 +105,7 @@ impl ControlPlane for MockControl {
         })
     }
 
-    async fn discover_providers(&self, _service: &str) -> Result<Vec<String>, SidecarError> {
+    async fn discover_providers(&self, _service: &str) -> Result<Vec<String>, BackendError> {
         Ok(Vec::new())
     }
 }

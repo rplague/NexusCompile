@@ -14,7 +14,7 @@ use crate::util::args;
 
 /// One completed or failed compile task.
 #[derive(Debug, Clone)]
-pub struct TaskResult {
+pub struct JobResult {
     pub unit: UnitHash,
     pub exit_code: i32,
     pub cache_hit: bool,
@@ -26,12 +26,12 @@ pub struct TaskResult {
 
 /// A classified task failure suitable for protocol mapping.
 #[derive(Debug, Clone)]
-pub struct TaskError {
+pub struct JobError {
     pub code: &'static str,
     pub message: String,
 }
 
-impl TaskError {
+impl JobError {
     pub fn new(code: &'static str, message: impl Into<String>) -> Self {
         Self {
             code,
@@ -40,22 +40,22 @@ impl TaskError {
     }
 }
 
-impl fmt::Display for TaskError {
+impl fmt::Display for JobError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.message)
     }
 }
 
-impl std::error::Error for TaskError {}
+impl std::error::Error for JobError {}
 
 /// Origin of a task execution, used for diagnostics.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TaskSource {
+pub enum JobSource {
     Local,
     Provider,
 }
 
-impl TaskSource {
+impl JobSource {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Local => "local",
@@ -81,7 +81,7 @@ pub struct ToolchainRequirement {
 
 /// Immutable task requirements used by local and remote placement.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TaskRequirements {
+pub struct JobRequirements {
     pub unit: UnitHash,
     pub plan_hash: Hash32,
     pub toolchain: ToolchainRequirement,
@@ -178,7 +178,7 @@ pub fn review_invocation(
 pub fn review_task(
     manifest: &ActionManifest,
     plan_hash: Hash32,
-) -> Result<TaskRequirements, ReviewError> {
+) -> Result<JobRequirements, ReviewError> {
     review_invocation(
         &manifest.args,
         manifest.env.get("CARGO_INCREMENTAL").map(String::as_str),
@@ -189,7 +189,7 @@ pub fn review_task(
             "manifest has no toolchain id",
         ));
     }
-    Ok(TaskRequirements {
+    Ok(JobRequirements {
         unit: UnitHash(
             manifest
                 .digest()

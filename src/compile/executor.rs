@@ -7,10 +7,10 @@ use std::time::Instant;
 
 use walkdir::WalkDir;
 
-use crate::compile::plan::TaskJob;
+use crate::compile::plan::UnitJob;
 use crate::compile::unit_cache::UnitCache;
 use crate::compile::hash::hex_hash;
-use crate::compile::{TaskError, TaskResult, TaskSource};
+use crate::compile::{JobError, JobResult, JobSource};
 use crate::log::{LogLevel, LogStruct, log_compile_failure};
 use crate::util::args;
 use crate::util::process;
@@ -18,37 +18,37 @@ use crate::workspace::Workspace;
 
 /// Execute one validated, materialized task.
 pub fn execute_job(
-    job: &TaskJob,
+    job: &UnitJob,
     rustc: &str,
     cache: &UnitCache,
     workspace: &Workspace,
-    source: TaskSource,
-) -> Result<TaskResult, TaskError> {
+    source: JobSource,
+) -> Result<JobResult, JobError> {
     let digest_prefix = &hex_hash(&job.unit.0)[..8];
     let prepared_job = job.prepare(cache)?;
-    let task = &prepared_job.prepared;
+    let task = &prepared_job.invocation;
 
     let staging = workspace
         .staging_dir(&job.unit)
-        .map_err(|error| TaskError::new("cache_error", error.to_string()))?;
+        .map_err(|error| JobError::new("cache_error", error.to_string()))?;
     let staging_out = staging.join("out");
     if let Err(error) = fs::create_dir_all(&staging_out) {
         let _ = fs::remove_dir_all(&staging);
-        return Err(TaskError::new("cache_error", error.to_string()));
+        return Err(JobError::new("cache_error", error.to_string()));
     }
 
     let exec_args = match rewrite_out_dir(&task.args, &staging_out) {
         Some(args) => args,
         None => {
             let _ = fs::remove_dir_all(&staging);
-            return Err(TaskError::new("unsupported", "unable to rewrite --out-dir"));
+            return Err(JobError::new("unsupported", "unable to rewrite --out-dir"));
         }
     };
 
     let started = Instant::now();
     let topic = match source {
-        TaskSource::Local => "本地编译",
-        TaskSource::Provider => "远端编译",
+        JobSource::Local => "本地编译",
+        JobSource::Provider => "远端编译",
     };
     LogStruct::new(
         LogLevel::Debug,
@@ -73,7 +73,7 @@ pub fn execute_job(
         Ok(output) => output,
         Err(error) => {
             let _ = fs::remove_dir_all(&staging);
-            return Err(TaskError::new("spawn_error", error.to_string()));
+            return Err(JobError::new("spawn_error", error.to_string()));
         }
     };
     let exit_code = process::exit_code(output.status);
@@ -98,7 +98,7 @@ pub fn execute_job(
             Some(prepared_job.file_count),
         );
         let _ = fs::remove_dir_all(&staging);
-        return Ok(TaskResult {
+        return Ok(JobResult {
             unit: job.unit,
             exit_code,
             cache_hit: false,
@@ -111,30 +111,30 @@ pub fn execute_job(
 
     if let Err(error) = rewrite_dep_info_files(&staging_out, &task.out_dir) {
         let _ = fs::remove_dir_all(&staging);
-        return Err(TaskError::new("artifact_error", error.to_string()));
+        return Err(JobError::new("artifact_error", error.to_string()));
     }
 
     let artifacts = match cache.collect_artifacts(&job.unit, &staging_out) {
         Ok(artifacts) if !artifacts.is_empty() => artifacts,
         Ok(_) => {
             let _ = fs::remove_dir_all(&staging);
-            return Err(TaskError::new("artifact_error", "rustc produced no outputs"));
+            return Err(JobError::new("artifact_error", "rustc produced no outputs"));
         }
         Err(error) => {
             let _ = fs::remove_dir_all(&staging);
-            return Err(TaskError::new("artifact_error", error.to_string()));
+            return Err(JobError::new("artifact_error", error.to_string()));
         }
     };
 
     if let Err(error) = cache.materialize_artifacts(&job.unit, &artifacts, &task.out_dir) {
         let _ = fs::remove_dir_all(&staging);
-        return Err(TaskError::new("artifact_error", error.to_string()));
+        return Err(JobError::new("artifact_error", error.to_string()));
     }
 
     let _ = cache.store_unit(job.unit, artifacts.clone());
     let _ = fs::remove_dir_all(&staging);
 
-    Ok(TaskResult {
+    Ok(JobResult {
         unit: job.unit,
         exit_code: 0,
         cache_hit: false,

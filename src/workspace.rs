@@ -23,7 +23,7 @@ impl Workspace {
         &self.root
     }
 
-    pub fn unit_dir(&self, unit: &UnitHash) -> PathBuf {
+    pub fn artifact_dir(&self, unit: &UnitHash) -> PathBuf {
         self.root.join("work").join(hex_hash(&unit.0))
     }
 
@@ -37,8 +37,8 @@ impl Workspace {
         Ok(dir)
     }
 
-    pub fn remove_unit_dir(&self, unit: &UnitHash) {
-        let _ = fs::remove_dir_all(self.unit_dir(unit));
+    pub fn remove_work_dir(&self, unit: &UnitHash) {
+        let _ = fs::remove_dir_all(self.artifact_dir(unit));
     }
 
     /// Remove stale staging directories; call once at startup.

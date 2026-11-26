@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::compile::hash::{hash_bytes, hex_hash};
-use crate::compile_protocol::{ArtifactRef, Hash32, StoredArtifact, UnitHash};
+use crate::compile_protocol::{ArtifactRef, Hash32, CachedArtifact, UnitHash};
 use crate::util::fs::set_mode;
 use crate::util::path::safe_relative;
 
@@ -30,7 +30,7 @@ impl UnitStore {
         &self.root
     }
 
-    pub fn units_dir(&self) -> PathBuf {
+    pub fn artifacts_dir(&self) -> PathBuf {
         self.root.join("units")
     }
 
@@ -38,8 +38,8 @@ impl UnitStore {
         self.root.join("tmp")
     }
 
-    pub fn unit_dir(&self, unit: &UnitHash) -> PathBuf {
-        self.units_dir().join(hex_hash(&unit.0))
+    pub fn artifact_dir(&self, unit: &UnitHash) -> PathBuf {
+        self.artifacts_dir().join(hex_hash(&unit.0))
     }
 
     /// Absolute path of one artifact inside its producing unit.
@@ -50,7 +50,7 @@ impl UnitStore {
                 format!("unsafe artifact path {path}"),
             ));
         }
-        Ok(self.unit_dir(unit).join(path))
+        Ok(self.artifact_dir(unit).join(path))
     }
 
     pub fn has(&self, unit: &UnitHash, path: &str) -> bool {
@@ -60,28 +60,28 @@ impl UnitStore {
     }
 
     pub fn has_unit(&self, unit: &UnitHash) -> bool {
-        self.unit_dir(unit).is_dir()
+        self.artifact_dir(unit).is_dir()
     }
 
     /// Copy one file of a unit into the store.
-    pub fn put_file(
+    pub fn store_file(
         &self,
         unit: &UnitHash,
         path: &str,
         source: &Path,
-    ) -> io::Result<StoredArtifact> {
+    ) -> io::Result<CachedArtifact> {
         let bytes = fs::read(source)?;
-        self.put_bytes(unit, path, &bytes)
+        self.store_bytes(unit, path, &bytes)
     }
 
-    pub fn put_bytes(
+    pub fn store_bytes(
         &self,
         unit: &UnitHash,
         path: &str,
         bytes: &[u8],
-    ) -> io::Result<StoredArtifact> {
+    ) -> io::Result<CachedArtifact> {
         let target = self.artifact_path(unit, path)?;
-        let stored = StoredArtifact {
+        let stored = CachedArtifact {
             checksum: hash_bytes(bytes),
             size: bytes.len() as u64,
         };
@@ -92,7 +92,7 @@ impl UnitStore {
         let parent = target
             .parent()
             .map(Path::to_path_buf)
-            .unwrap_or_else(|| self.units_dir());
+            .unwrap_or_else(|| self.artifacts_dir());
         fs::create_dir_all(parent)?;
         fs::create_dir_all(self.tmp_dir())?;
         let temp = self
@@ -192,7 +192,7 @@ impl UnitStore {
     }
 
     pub fn remove_unit(&self, unit: &UnitHash) -> io::Result<()> {
-        match fs::remove_dir_all(self.unit_dir(unit)) {
+        match fs::remove_dir_all(self.artifact_dir(unit)) {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
             Err(error) => Err(error),
@@ -219,7 +219,7 @@ mod tests {
         let store = UnitStore::new(root.path());
         let unit = UnitHash(Hash32([1; 32]));
 
-        let stored = store.put_bytes(&unit, "libdemo.rlib", b"hello").unwrap();
+        let stored = store.store_bytes(&unit, "libdemo.rlib", b"hello").unwrap();
         assert_eq!(stored.size, 5);
         assert!(store.has(&unit, "libdemo.rlib"));
         assert_eq!(store.read_chunk(&unit, "libdemo.rlib", 1, 3).unwrap(), b"ell");
@@ -241,7 +241,7 @@ mod tests {
         let store = UnitStore::new(root.path());
         let unit = UnitHash(Hash32([2; 32]));
         for path in ["../escape", "/tmp/escape", "a/../../escape"] {
-            assert!(store.put_bytes(&unit, path, b"x").is_err(), "case: {path}");
+            assert!(store.store_bytes(&unit, path, b"x").is_err(), "case: {path}");
         }
     }
 
@@ -250,7 +250,7 @@ mod tests {
         let root = TempDir::new("unit-store-bad");
         let store = UnitStore::new(root.path());
         let unit = UnitHash(Hash32([3; 32]));
-        store.put_bytes(&unit, "libdemo.rlib", b"payload").unwrap();
+        store.store_bytes(&unit, "libdemo.rlib", b"payload").unwrap();
         let artifact = ArtifactRef {
             path: "libdemo.rlib".into(),
             size: 7,
@@ -267,7 +267,7 @@ mod tests {
         let root = TempDir::new("unit-store-remove");
         let store = UnitStore::new(root.path());
         let unit = UnitHash(Hash32([4; 32]));
-        store.put_bytes(&unit, "a.rlib", b"a").unwrap();
+        store.store_bytes(&unit, "a.rlib", b"a").unwrap();
         store.remove_unit(&unit).unwrap();
         assert!(!store.has_unit(&unit));
     }

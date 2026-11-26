@@ -1,15 +1,15 @@
-//! Provider role: capacity, subscriptions, tasks, and remote task execution.
+//! Provider role: capacity, subscriptions, units, and remote unit execution.
 
 use std::collections::HashMap;
 use std::fs;
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use crate::capacity::CapacitySnapshot;
-use crate::compile::plan::TaskJob;
+use crate::compile::plan::UnitJob;
 use crate::compile::unit_cache::UnitCache;
 use crate::compile::hash::hex_hash;
 use crate::compile_protocol::{
-    AppRequest, AppResponse, ErrorCode, Hash32, LeaseId, ArtifactRef, PeerId, UnitHash, TaskState,
+    AppRequest, AppResponse, ErrorCode, Hash32, LeaseId, ArtifactRef, PeerId, UnitHash, UnitState,
     ToolchainCapability,
 };
 use crate::log::{LogLevel, LogStruct};
@@ -36,13 +36,13 @@ pub struct Lease {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TaskEntry {
+pub struct UnitEntry {
     pub consumer: PeerId,
     pub lease_id: LeaseId,
     pub plan_hash: Hash32,
     pub toolchain_id: String,
     pub target: String,
-    pub state: TaskState,
+    pub state: UnitState,
 }
 
 #[derive(Debug)]
@@ -52,7 +52,7 @@ struct Inner {
     free_slots: u32,
     capabilities: Vec<ToolchainCapability>,
     subscriptions: HashMap<PeerId, Subscription>,
-    tasks: HashMap<UnitHash, TaskEntry>,
+    units: HashMap<UnitHash, UnitEntry>,
     leases: HashMap<LeaseId, Lease>,
 }
 
@@ -72,7 +72,7 @@ impl Provider {
                 free_slots: max_slots,
                 capabilities: Vec::new(),
                 subscriptions: HashMap::new(),
-                tasks: HashMap::new(),
+                units: HashMap::new(),
                 leases: HashMap::new(),
             }),
         }
@@ -106,16 +106,16 @@ impl Provider {
 
     pub fn queue_len(&self) -> u32 {
         self.read()
-            .tasks
+            .units
             .values()
-            .filter(|entry| matches!(entry.state, TaskState::Queued))
+            .filter(|entry| matches!(entry.state, UnitState::Queued))
             .count()
             .try_into()
             .unwrap_or(u32::MAX)
     }
 
     /// Free slots come from the latest capacity sample. They are deliberately
-    /// not reduced by active tasks; `/proc` usage already includes them.
+    /// not reduced by active units; `/proc` usage already includes them.
     pub fn free_slots(&self) -> u32 {
         self.read().free_slots
     }
@@ -140,9 +140,9 @@ impl Provider {
             max_slots: inner.max_slots,
             free_slots: inner.free_slots,
             queue_len: inner
-                .tasks
+                .units
                 .values()
-                .filter(|entry| matches!(entry.state, TaskState::Queued))
+                .filter(|entry| matches!(entry.state, UnitState::Queued))
                 .count()
                 .try_into()
                 .unwrap_or(u32::MAX),
@@ -249,16 +249,16 @@ impl Provider {
         }
 
         let mut inner = self.write();
-        if let Some(existing) = inner.tasks.get(&unit).cloned() {
+        if let Some(existing) = inner.units.get(&unit).cloned() {
             match &existing.state {
-                TaskState::Queued | TaskState::Running => {
+                UnitState::Queued | UnitState::Running => {
                     return AppResponse::Granted {
                         unit,
                         lease_id: existing.lease_id,
                     };
                 }
                 _ => {
-                    inner.tasks.remove(&unit);
+                    inner.units.remove(&unit);
                     inner.leases.retain(|_, lease| lease.unit != unit);
                 }
             }
@@ -271,24 +271,24 @@ impl Provider {
         }
 
         let lease_id = new_lease(&mut inner, unit);
-        inner.tasks.insert(
+        inner.units.insert(
             unit,
-            TaskEntry {
+            UnitEntry {
                 consumer,
                 lease_id,
                 plan_hash,
                 toolchain_id,
                 target,
-                state: TaskState::Queued,
+                state: UnitState::Queued,
             },
         );
 
         AppResponse::Granted { unit, lease_id }
     }
 
-    pub fn task_ready(&self, unit: UnitHash, lease_id: LeaseId) -> AppResponse {
+    pub fn unit_ready(&self, unit: UnitHash, lease_id: LeaseId) -> AppResponse {
         let mut inner = self.write();
-        let Some(entry) = inner.tasks.get_mut(&unit) else {
+        let Some(entry) = inner.units.get_mut(&unit) else {
             return AppResponse::error(ErrorCode::NotFound, "unknown task");
         };
         if entry.lease_id != lease_id {
@@ -296,22 +296,22 @@ impl Provider {
         }
 
         match entry.state {
-            TaskState::Queued => {
-                entry.state = TaskState::Running;
+            UnitState::Queued => {
+                entry.state = UnitState::Running;
                 AppResponse::Ack
             }
-            TaskState::Running => AppResponse::Ack,
+            UnitState::Running => AppResponse::Ack,
             _ => AppResponse::error(ErrorCode::InvalidState, "task is not queued"),
         }
     }
 
-    pub fn task_entry(&self, unit: &UnitHash) -> Option<TaskEntry> {
-        self.read().tasks.get(unit).cloned()
+    pub fn unit_entry(&self, unit: &UnitHash) -> Option<UnitEntry> {
+        self.read().units.get(unit).cloned()
     }
 
-    pub fn discard_task(&self, unit: UnitHash) {
+    pub fn discard_unit(&self, unit: UnitHash) {
         let mut inner = self.write();
-        inner.tasks.remove(&unit);
+        inner.units.remove(&unit);
         inner.leases.retain(|_, lease| lease.unit != unit);
     }
 
@@ -333,11 +333,11 @@ impl Provider {
         for lease_id in expired {
             if let Some(lease) = inner.leases.remove(&lease_id)
                 && !inner.leases.values().any(|l| l.unit == lease.unit)
-                && inner.tasks.get(&lease.unit).is_some_and(|entry| {
-                    matches!(entry.state, TaskState::Done { .. } | TaskState::Queued)
+                && inner.units.get(&lease.unit).is_some_and(|entry| {
+                    matches!(entry.state, UnitState::Done { .. } | UnitState::Queued)
                 })
             {
-                inner.tasks.remove(&lease.unit);
+                inner.units.remove(&lease.unit);
             }
         }
     }
@@ -353,7 +353,7 @@ impl Provider {
     }
 
     pub fn status(&self, unit: UnitHash) -> AppResponse {
-        match self.read().tasks.get(&unit) {
+        match self.read().units.get(&unit) {
             Some(entry) => AppResponse::TaskStatus {
                 state: entry.state.clone(),
             },
@@ -363,12 +363,12 @@ impl Provider {
 
     pub fn cancel(&self, unit: UnitHash) -> AppResponse {
         let mut inner = self.write();
-        let Some(entry) = inner.tasks.get_mut(&unit) else {
+        let Some(entry) = inner.units.get_mut(&unit) else {
             return AppResponse::error(ErrorCode::NotFound, "unknown task");
         };
 
-        if matches!(entry.state, TaskState::Queued | TaskState::Running) {
-            entry.state = TaskState::Cancelled;
+        if matches!(entry.state, UnitState::Queued | UnitState::Running) {
+            entry.state = UnitState::Cancelled;
         }
         inner.leases.retain(|_, lease| lease.unit != unit);
         AppResponse::Ack
@@ -380,40 +380,40 @@ impl Provider {
         let unit = lease.unit;
         let remove = !inner.leases.values().any(|l| l.unit == unit)
             && inner
-                .tasks
+                .units
                 .get(&unit)
-                .is_some_and(|entry| matches!(entry.state, TaskState::Done { .. }));
+                .is_some_and(|entry| matches!(entry.state, UnitState::Done { .. }));
         if remove {
-            inner.tasks.remove(&unit);
+            inner.units.remove(&unit);
         }
         Some(unit)
     }
 
-    pub fn complete_task(&self, unit: UnitHash, artifacts: Vec<ArtifactRef>) -> AppResponse {
+    pub fn complete_unit(&self, unit: UnitHash, artifacts: Vec<ArtifactRef>) -> AppResponse {
         let mut inner = self.write();
-        let Some(entry) = inner.tasks.get_mut(&unit) else {
+        let Some(entry) = inner.units.get_mut(&unit) else {
             return AppResponse::error(ErrorCode::NotFound, "unknown task");
         };
 
         match entry.state {
-            TaskState::Queued | TaskState::Running => {
-                entry.state = TaskState::Done { artifacts };
+            UnitState::Queued | UnitState::Running => {
+                entry.state = UnitState::Done { artifacts };
                 AppResponse::Ack
             }
             _ => AppResponse::error(ErrorCode::InvalidState, "task is not running"),
         }
     }
 
-    pub fn fail_task(
+    pub fn fail_unit(
         &self,
         unit: UnitHash,
         code: ErrorCode,
         message: impl Into<String>,
     ) -> AppResponse {
-        self.fail_task_with_logs(unit, code, message, Vec::new(), Vec::new())
+        self.fail_unit_with_logs(unit, code, message, Vec::new(), Vec::new())
     }
 
-    pub fn fail_task_with_logs(
+    pub fn fail_unit_with_logs(
         &self,
         unit: UnitHash,
         code: ErrorCode,
@@ -422,13 +422,13 @@ impl Provider {
         stderr: Vec<u8>,
     ) -> AppResponse {
         let mut inner = self.write();
-        let Some(entry) = inner.tasks.get_mut(&unit) else {
+        let Some(entry) = inner.units.get_mut(&unit) else {
             return AppResponse::error(ErrorCode::NotFound, "unknown task");
         };
 
         match entry.state {
-            TaskState::Queued | TaskState::Running => {
-                entry.state = TaskState::Failed {
+            UnitState::Queued | UnitState::Running => {
+                entry.state = UnitState::Failed {
                     code,
                     message: message.into(),
                     stdout,
@@ -452,9 +452,9 @@ impl Provider {
 
 fn active_slot_count(inner: &Inner) -> u32 {
     inner
-        .tasks
+        .units
         .values()
-        .filter(|entry| matches!(entry.state, TaskState::Queued | TaskState::Running))
+        .filter(|entry| matches!(entry.state, UnitState::Queued | UnitState::Running))
         .count()
         .try_into()
         .unwrap_or(u32::MAX)
@@ -476,7 +476,7 @@ pub fn spawn_task(
     provider: Arc<Provider>,
     cache: Arc<UnitCache>,
     workspace: Arc<Workspace>,
-    job: TaskJob,
+    job: UnitJob,
     rustc: String,
 ) -> tokio::task::JoinHandle<()> {
     tokio::task::spawn_blocking(move || {
@@ -488,11 +488,11 @@ fn run_task_blocking(
     provider: Arc<Provider>,
     cache: Arc<UnitCache>,
     workspace: Arc<Workspace>,
-    job: TaskJob,
+    job: UnitJob,
     rustc: String,
 ) {
     let unit = job.unit;
-    let task_dir = workspace.unit_dir(&unit);
+    let staging_dir = workspace.work_dir(&unit);
     let digest_prefix = &hex_hash(&unit.0)[..8];
     LogStruct::new(
         LogLevel::Debug,
@@ -507,8 +507,8 @@ fn run_task_blocking(
             format!("unit={digest_prefix}: {message}"),
         )
         .emit();
-        provider.fail_task_with_logs(unit, code, message, stdout, stderr);
-        let _ = fs::remove_dir_all(&task_dir);
+        provider.fail_unit_with_logs(unit, code, message, stdout, stderr);
+        let _ = fs::remove_dir_all(&staging_dir);
     };
 
     let result = match crate::compile::executor::execute_job(
@@ -516,7 +516,7 @@ fn run_task_blocking(
         &rustc,
         &cache,
         &workspace,
-        crate::compile::TaskSource::Provider,
+        crate::compile::JobSource::Provider,
     ) {
         Ok(result) => result,
         Err(error) => {
@@ -548,7 +548,7 @@ fn run_task_blocking(
         format!("unit={digest_prefix}"),
     )
     .emit();
-    provider.complete_task(unit, result.artifacts);
+    provider.complete_unit(unit, result.artifacts);
 }
 
 #[cfg(test)]
@@ -642,8 +642,8 @@ mod tests {
         ));
         assert_eq!(provider.available_slots(), 0);
 
-        provider.fail_task(id, ErrorCode::Internal, "reset");
-        provider.discard_task(id);
+        provider.fail_unit(id, ErrorCode::Internal, "reset");
+        provider.discard_unit(id);
 
         provider.set_capacity(1, 0);
         assert_eq!(
@@ -671,11 +671,11 @@ mod tests {
             AppResponse::Granted { lease_id, .. } => lease_id,
             other => panic!("expected granted, got {other:?}"),
         };
-        assert_eq!(provider.task_ready(id, lease), AppResponse::Ack);
+        assert_eq!(provider.unit_ready(id, lease), AppResponse::Ack);
         assert_eq!(
             provider.status(id),
             AppResponse::TaskStatus {
-                state: TaskState::Running
+                state: UnitState::Running
             }
         );
 
@@ -686,14 +686,14 @@ mod tests {
             checksum: manifest(9),
         };
         assert_eq!(
-            provider.complete_task(id, vec![output.clone()]),
+            provider.complete_unit(id, vec![output.clone()]),
             AppResponse::Ack
         );
         assert_eq!(provider.free_slots(), 1);
         assert_eq!(
             provider.status(id),
             AppResponse::TaskStatus {
-                state: TaskState::Done {
+                state: UnitState::Done {
                     artifacts: vec![output]
                 }
             }
@@ -702,7 +702,7 @@ mod tests {
             provider.reserve(peer("consumer"), id, 1, manifest(2), String::new(), String::new()),
             AppResponse::Granted { .. }
         ));
-        provider.discard_task(id);
+        provider.discard_unit(id);
 
         let cancelled = task(3);
         assert!(matches!(
@@ -713,7 +713,7 @@ mod tests {
         assert_eq!(
             provider.status(cancelled),
             AppResponse::TaskStatus {
-                state: TaskState::Cancelled
+                state: UnitState::Cancelled
             }
         );
 
@@ -723,7 +723,7 @@ mod tests {
             AppResponse::Granted { .. }
         ));
         assert_eq!(
-            provider.fail_task(failed, ErrorCode::Internal, "boom"),
+            provider.fail_unit(failed, ErrorCode::Internal, "boom"),
             AppResponse::Ack
         );
 
@@ -744,14 +744,14 @@ mod tests {
             AppResponse::Granted { lease_id, .. } => lease_id,
             other => panic!("expected granted, got {other:?}"),
         };
-        assert_eq!(provider.task_ready(id, lease_one), AppResponse::Ack);
+        assert_eq!(provider.unit_ready(id, lease_one), AppResponse::Ack);
         let output = ArtifactRef {
             path: "libdemo.rlib".into(),
             size: 10,
             mode: 0o644,
             checksum: manifest(9),
         };
-        provider.complete_task(id, vec![output]);
+        provider.complete_unit(id, vec![output]);
 
         // Done 条目不再参与命中：下次申请按新任务处理，并清掉旧租约。
         let lease_two = match provider.reserve(peer("b"), id, 1, manifest(2), String::new(), String::new()) {
@@ -762,8 +762,8 @@ mod tests {
         assert_eq!(provider.lease_count_for(id), 1);
         assert_eq!(provider.result_ack(lease_one), None);
         assert!(matches!(
-            provider.task_entry(&id).unwrap().state,
-            TaskState::Queued
+            provider.unit_entry(&id).unwrap().state,
+            UnitState::Queued
         ));
     }
 
@@ -776,7 +776,7 @@ mod tests {
 
         provider.expire_leases(now_ms().saturating_add(LEASE_TTL_MS + 1));
 
-        assert!(provider.task_entry(&id).is_none());
+        assert!(provider.unit_entry(&id).is_none());
         assert_eq!(provider.available_slots(), 1);
     }
 

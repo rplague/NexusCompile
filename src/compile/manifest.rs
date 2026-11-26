@@ -58,7 +58,7 @@ impl fmt::Display for ManifestError {
 impl std::error::Error for ManifestError {}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct InputBlob {
+pub struct UnitInput {
     pub path: String,
     /// The unit that produced this artifact, when its `.nexus` marker says so.
     pub unit: Option<UnitHash>,
@@ -77,7 +77,7 @@ pub struct ActionManifest {
     pub edition: Option<String>,
     pub args: Vec<String>,
     pub env: BTreeMap<String, String>,
-    pub inputs: Vec<InputBlob>,
+    pub inputs: Vec<UnitInput>,
     pub outputs: Vec<String>,
     pub incremental: bool,
 }
@@ -155,7 +155,7 @@ fn collect_inputs(
     manifest_dir: &Path,
     args: &[String],
     env: &HashMap<String, String>,
-) -> Result<Vec<InputBlob>, ManifestError> {
+) -> Result<Vec<UnitInput>, ManifestError> {
     let parsed =
         unitspec::parse_args(args, cwd).map_err(|error| ManifestError::new(error.to_string()))?;
     let native_out_dir = env.get("OUT_DIR").map(|value| resolve_path(cwd, value));
@@ -170,7 +170,7 @@ fn collect_inputs(
         return Err(ManifestError::unresolved(unresolved));
     }
 
-    let mut inputs = BTreeMap::<String, InputBlob>::new();
+    let mut inputs = BTreeMap::<String, UnitInput>::new();
     for file in &files {
         add_artifact(&file.real, &file.logical, &mut inputs)?;
     }
@@ -446,10 +446,10 @@ fn link_closure(candidates: &[PathBuf], seeds: &[PathBuf]) -> Option<Vec<PathBuf
     Some(files)
 }
 
-fn add_file(
+fn add_inline(
     path: &Path,
     logical: &str,
-    inputs: &mut BTreeMap<String, InputBlob>,
+    inputs: &mut BTreeMap<String, UnitInput>,
 ) -> Result<(), ManifestError> {
     if inputs.contains_key(logical) {
         return Ok(());
@@ -458,7 +458,7 @@ fn add_file(
     scan_log("manifest", path, logical, &hash, size);
     inputs.insert(
         logical.to_string(),
-        InputBlob {
+        UnitInput {
             path: logical.to_string(),
             unit: None,
             size,
@@ -473,7 +473,7 @@ fn add_file(
 fn add_artifact(
     path: &Path,
     logical: &str,
-    inputs: &mut BTreeMap<String, InputBlob>,
+    inputs: &mut BTreeMap<String, UnitInput>,
 ) -> Result<(), ManifestError> {
     if inputs.contains_key(logical) {
         return Ok(());
@@ -481,7 +481,7 @@ fn add_artifact(
     if let Some(unit) = read_unit_marker(path) {
         inputs.insert(
             logical.to_string(),
-            InputBlob {
+            UnitInput {
                 path: logical.to_string(),
                 unit: Some(unit),
                 size: 0,
@@ -489,7 +489,7 @@ fn add_artifact(
         );
         return Ok(());
     }
-    add_file(path, logical, inputs)
+    add_inline(path, logical, inputs)
 }
 
 /// Read `<artifact>.nexus`, which stores the unit hash that produced it.
@@ -720,7 +720,7 @@ pub fn toolchain_info(rustc: &Path, target: &str) -> Result<ToolchainInfo, Manif
 ///
 /// This value is a wire contract: a provider advertises it in
 /// `ToolchainCapability::id`, and `remote_candidates` only selects providers
-/// whose advertised id equals `TaskRequirements::toolchain.id`. It must
+/// whose advertised id equals `JobRequirements::toolchain.id`. It must
 /// therefore be portable across machines, which is why it is derived from the
 /// compiler's own `-vV` report rather than from local file metadata.
 pub fn toolchain_id(rustc: &Path, target: &str) -> Result<String, ManifestError> {

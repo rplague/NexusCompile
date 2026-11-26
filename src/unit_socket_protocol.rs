@@ -10,20 +10,20 @@ use serde::{Deserialize, Serialize};
 
 use crate::compile_protocol::{ArtifactRef, Hash32, UnitHash};
 
-pub const LOCAL_TASK_PROTOCOL_VERSION: u16 = 4;
-pub const TASK_CHUNK_SIZE: usize = 1024 * 1024;
+pub const UNIT_SOCKET_PROTOCOL_VERSION: u16 = 4;
+pub const PLAN_CHUNK_SIZE: usize = 1024 * 1024;
 pub const MAX_FRAME: usize = 16 << 20;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LocalTaskRequest {
+pub struct SocketRequest {
     pub v: u16,
-    pub body: LocalTaskRequestBody,
+    pub body: SocketRequestBody,
 }
 
-impl LocalTaskRequest {
-    pub fn new(body: LocalTaskRequestBody) -> Self {
+impl SocketRequest {
+    pub fn new(body: SocketRequestBody) -> Self {
         Self {
-            v: LOCAL_TASK_PROTOCOL_VERSION,
+            v: UNIT_SOCKET_PROTOCOL_VERSION,
             body,
         }
     }
@@ -31,7 +31,7 @@ impl LocalTaskRequest {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "snake_case")]
-pub enum LocalTaskRequestBody {
+pub enum SocketRequestBody {
     /// Does this node already hold the unit?
     UnitLookup {
         unit: UnitHash,
@@ -77,21 +77,21 @@ pub enum LocalTaskRequestBody {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LocalTaskResponse {
+pub struct SocketResponse {
     pub v: u16,
-    pub body: LocalTaskResponseBody,
+    pub body: SocketResponseBody,
 }
 
-impl LocalTaskResponse {
-    pub fn new(body: LocalTaskResponseBody) -> Self {
+impl SocketResponse {
+    pub fn new(body: SocketResponseBody) -> Self {
         Self {
-            v: LOCAL_TASK_PROTOCOL_VERSION,
+            v: UNIT_SOCKET_PROTOCOL_VERSION,
             body,
         }
     }
 
     pub fn error(code: impl Into<String>, message: impl Into<String>) -> Self {
-        Self::new(LocalTaskResponseBody::Error {
+        Self::new(SocketResponseBody::Error {
             code: code.into(),
             message: message.into(),
         })
@@ -100,7 +100,7 @@ impl LocalTaskResponse {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "snake_case")]
-pub enum LocalTaskResponseBody {
+pub enum SocketResponseBody {
     Hit {
         artifacts: Vec<ArtifactRef>,
     },
@@ -168,7 +168,7 @@ mod tests {
 
     #[test]
     fn unit_upload_round_trip() {
-        let request = LocalTaskRequest::new(LocalTaskRequestBody::UnitUpload {
+        let request = SocketRequest::new(SocketRequestBody::UnitUpload {
             unit: UnitHash(Hash32([3; 32])),
             path: "libdemo.rlib".into(),
             offset: 7,
@@ -178,13 +178,13 @@ mod tests {
         });
         let mut bytes = Vec::new();
         ciborium::ser::into_writer(&request, &mut bytes).unwrap();
-        let decoded: LocalTaskRequest = ciborium::de::from_reader(bytes.as_slice()).unwrap();
+        let decoded: SocketRequest = ciborium::de::from_reader(bytes.as_slice()).unwrap();
         assert_eq!(decoded, request);
     }
 
     #[test]
     fn request_and_response_roundtrip() {
-        let request = LocalTaskRequest::new(LocalTaskRequestBody::Start {
+        let request = SocketRequest::new(SocketRequestBody::Start {
             unit: UnitHash(Hash32([1; 32])),
             plan_hash: Hash32([2; 32]),
             plan_len: 3,
@@ -193,20 +193,20 @@ mod tests {
         });
         let mut bytes = Vec::new();
         write_message(&mut bytes, &request).unwrap();
-        let decoded: LocalTaskRequest = read_message(&mut Cursor::new(bytes)).unwrap();
+        let decoded: SocketRequest = read_message(&mut Cursor::new(bytes)).unwrap();
         assert_eq!(decoded, request);
 
-        let response = LocalTaskResponse::new(LocalTaskResponseBody::Miss);
+        let response = SocketResponse::new(SocketResponseBody::Miss);
         let mut bytes = Vec::new();
         write_message(&mut bytes, &response).unwrap();
-        let decoded: LocalTaskResponse = read_message(&mut Cursor::new(bytes)).unwrap();
+        let decoded: SocketResponse = read_message(&mut Cursor::new(bytes)).unwrap();
         assert_eq!(decoded, response);
     }
     #[test]
     fn oversized_frame_is_rejected() {
         let mut bytes = Vec::new();
         bytes.extend_from_slice(&((MAX_FRAME + 1) as u32).to_be_bytes());
-        let result: std::io::Result<LocalTaskRequest> = read_message(&mut Cursor::new(bytes));
+        let result: std::io::Result<SocketRequest> = read_message(&mut Cursor::new(bytes));
         assert!(result.is_err());
     }
 }

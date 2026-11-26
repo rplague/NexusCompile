@@ -95,7 +95,7 @@ impl Default for LeaseId {
 
 /// A stored artifact: bytes plus their checksum, never used as a key.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct StoredArtifact {
+pub struct CachedArtifact {
     pub checksum: Hash32,
     pub size: u64,
 }
@@ -134,7 +134,7 @@ pub enum ErrorCode {
 /// Task state returned by Status.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
-pub enum TaskState {
+pub enum UnitState {
     Queued,
     Running,
     Done {
@@ -264,7 +264,7 @@ pub enum AppResponse {
         data: Vec<u8>,
     },
     TaskStatus {
-        state: TaskState,
+        state: UnitState,
     },
     Error {
         code: ErrorCode,
@@ -383,7 +383,7 @@ mod tests {
             data: vec![1, 2, 3],
         });
         roundtrip_response(AppResponse::TaskStatus {
-            state: TaskState::Queued,
+            state: UnitState::Queued,
         });
         roundtrip_response(AppResponse::Error {
             code: ErrorCode::NotFound,

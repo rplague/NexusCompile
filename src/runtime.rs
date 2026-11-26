@@ -25,7 +25,7 @@ use crate::paths;
 use crate::pool;
 use crate::pool::{Consumer, Provider};
 use crate::remote::Coordinator;
-use crate::scheduler::{TaskQueue, TaskScheduler};
+use crate::scheduler::{JobQueue, JobScheduler};
 use crate::state::AppState;
 use crate::workspace::Workspace;
 
@@ -200,7 +200,7 @@ pub async fn start(options: RuntimeOptions) -> Result<RuntimeHandle, RuntimeErro
         LogStruct::new(LogLevel::Warning, "清理暂存目录失败", error.to_string()).emit();
     }
     let control = new_control();
-    let task_queue = Arc::new(TaskQueue::new());
+    let task_queue = Arc::new(JobQueue::new());
     let app = AppState::new(
         provider.clone(),
         consumer.clone(),
@@ -218,7 +218,7 @@ pub async fn start(options: RuntimeOptions) -> Result<RuntimeHandle, RuntimeErro
         control.clone(),
         config.clone(),
     ));
-    let scheduler = Arc::new(TaskScheduler::new(task_queue.clone(), coordinator.clone()));
+    let scheduler = Arc::new(JobScheduler::new(task_queue.clone(), coordinator.clone()));
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let (done_tx, done_rx) = watch::channel(None);
@@ -254,8 +254,8 @@ pub async fn start(options: RuntimeOptions) -> Result<RuntimeHandle, RuntimeErro
 struct RuntimeServices {
     app: AppState,
     coordinator: Arc<Coordinator>,
-    scheduler: Arc<TaskScheduler>,
-    task_queue: Arc<TaskQueue>,
+    scheduler: Arc<JobScheduler>,
+    task_queue: Arc<JobQueue>,
     cache: Arc<UnitCache>,
     workspace: Arc<Workspace>,
     control: ControlHandle,
@@ -419,7 +419,7 @@ fn spawn_cache_sweeper(cache: Arc<UnitCache>) -> JoinHandle<()> {
 fn bind_task_service(
     socket: &std::path::Path,
     coordinator: Arc<Coordinator>,
-    task_queue: Arc<TaskQueue>,
+    task_queue: Arc<JobQueue>,
     cache: Arc<UnitCache>,
     workspace: Arc<Workspace>,
 ) -> Option<JoinHandle<()>> {

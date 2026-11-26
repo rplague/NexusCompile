@@ -1,12 +1,12 @@
 //! Consumer-side remote task coordinator.
 
-use crate::compile::plan::{TaskJob, TaskPlan, decode_plan};
+use crate::compile::plan::{UnitJob, UnitPlan, decode_plan};
 use crate::compile::unit_cache::UnitCache;
 use crate::compile::executor;
 use crate::compile::hash::hex_hash;
-use crate::compile::{TaskError, TaskResult, TaskSource};
+use crate::compile::{JobError, JobResult, JobSource};
 use crate::compile_protocol::{
-    AppRequest, AppResponse, ArtifactRef, ErrorCode, Hash32, LeaseId, PeerId, TaskState, UnitHash,
+    AppRequest, AppResponse, ArtifactRef, ErrorCode, Hash32, LeaseId, PeerId, UnitState, UnitHash,
 };
 use crate::config::ServiceConfig;
 use crate::control::{self, ControlHandle};
@@ -63,7 +63,7 @@ impl Coordinator {
     }
 
     /// Import one unit from a peer that has it recorded as a source.
-    pub(crate) async fn import_unit(&self, unit: UnitHash) -> Option<Vec<ArtifactRef>> {
+    pub(crate) async fn fetch_unit(&self, unit: UnitHash) -> Option<Vec<ArtifactRef>> {
         let providers = self.consumer.unit_sources_of(&unit);
         if providers.is_empty() {
             return None;
@@ -94,7 +94,7 @@ impl Coordinator {
     }
 
     /// 订阅视图里当前可用的远端 provider。
-    pub(crate) fn remote_candidates(&self, job: &TaskJob) -> Vec<PeerId> {
+    pub(crate) fn remote_candidates(&self, job: &UnitJob) -> Vec<PeerId> {
         let views = self.consumer.providers();
         let providers: Vec<PeerId> = views
             .iter()
@@ -142,7 +142,7 @@ impl Coordinator {
     }
 
     /// 在调度线程内同步完成「判断 + 扣减」。
-    pub(crate) fn admit_local(&self, job: &TaskJob) -> LocalAdmission {
+    pub(crate) fn admit_local(&self, job: &UnitJob) -> LocalAdmission {
         let unit = job.unit;
         let consumer = self.provider.provider_id();
         match self.provider.reserve(
@@ -157,7 +157,7 @@ impl Coordinator {
             AppResponse::Cached { .. } => {
                 // 本地缓存已在 process_task 查过且未命中，这个 Done 条目不可用；
                 // 丢掉它，下一轮重新编译，避免一直拿到同一个缓存答复。
-                self.provider.discard_task(unit);
+                self.provider.discard_unit(unit);
                 LocalAdmission::Busy
             }
             _ => LocalAdmission::Busy,
@@ -166,105 +166,105 @@ impl Coordinator {
 
     pub(crate) async fn run_local_with_lease(
         &self,
-        job: TaskJob,
+        job: UnitJob,
         rustc: String,
         lease: LeaseId,
-    ) -> Result<TaskResult, TaskError> {
+    ) -> Result<JobResult, JobError> {
         let unit = job.unit;
         if !matches!(
-            self.provider.task_ready(unit, lease),
+            self.provider.unit_ready(unit, lease),
             crate::compile_protocol::AppResponse::Ack
         ) {
-            let _ = self.provider.fail_task(
+            let _ = self.provider.fail_unit(
                 unit,
                 crate::compile_protocol::ErrorCode::Internal,
                 "local task was not ready",
             );
-            self.provider.discard_task(unit);
-            return Err(TaskError::new("reserve_error", "local task was not ready"));
+            self.provider.discard_unit(unit);
+            return Err(JobError::new("reserve_error", "local task was not ready"));
         }
 
-        if let Err(error) = self.import_local_deps(&job).await {
-            self.provider.fail_task(
+        if let Err(error) = self.fetch_missing_deps(&job).await {
+            self.provider.fail_unit(
                 unit,
                 crate::compile_protocol::ErrorCode::Internal,
                 error.message.clone(),
             );
-            self.provider.discard_task(unit);
+            self.provider.discard_unit(unit);
             return Err(error);
         }
 
         let cache = self.cache.clone();
         let workspace = self.workspace.clone();
         let result = tokio::task::spawn_blocking(move || {
-            executor::execute_job(&job, &rustc, &cache, &workspace, TaskSource::Local)
+            executor::execute_job(&job, &rustc, &cache, &workspace, JobSource::Local)
         })
         .await
-        .map_err(|error| TaskError::new("join_error", error.to_string()))?;
+        .map_err(|error| JobError::new("join_error", error.to_string()))?;
 
         match &result {
             Ok(task_result) if task_result.exit_code == 0 => {
                 self.provider
-                    .complete_task(unit, task_result.artifacts.clone());
+                    .complete_unit(unit, task_result.artifacts.clone());
                 self.provider.result_ack(lease);
             }
             Ok(task_result) => {
-                self.provider.fail_task(
+                self.provider.fail_unit(
                     unit,
                     crate::compile_protocol::ErrorCode::Compile,
                     format!("rustc exited with {}", task_result.exit_code),
                 );
-                self.provider.discard_task(unit);
+                self.provider.discard_unit(unit);
             }
             Err(error) => {
-                self.provider.fail_task(
+                self.provider.fail_unit(
                     unit,
                     crate::compile_protocol::ErrorCode::Internal,
                     error.message.clone(),
                 );
-                self.provider.discard_task(unit);
+                self.provider.discard_unit(unit);
             }
         }
 
         result
     }
 
-    pub(crate) fn local_rustc(&self, job: &TaskJob) -> Option<String> {
+    pub(crate) fn local_rustc(&self, job: &UnitJob) -> Option<String> {
         resolve_toolchain(&self.config, &job.requirements.toolchain)
             .ok()
             .map(|resolved| resolved.rustc)
     }
 
-    pub(crate) fn task_is_queued(&self, unit: UnitHash, lease_id: LeaseId) -> bool {
-        self.provider.task_entry(&unit).is_some_and(|entry| {
-            entry.lease_id == lease_id && matches!(entry.state, TaskState::Queued)
+    pub(crate) fn unit_is_queued(&self, unit: UnitHash, lease_id: LeaseId) -> bool {
+        self.provider.unit_entry(&unit).is_some_and(|entry| {
+            entry.lease_id == lease_id && matches!(entry.state, UnitState::Queued)
         })
     }
 
     pub(crate) async fn start_remote_local(
         &self,
-        job: TaskJob,
+        job: UnitJob,
         unit: UnitHash,
         lease_id: LeaseId,
         rustc: String,
-    ) -> Result<tokio::task::JoinHandle<()>, TaskError> {
+    ) -> Result<tokio::task::JoinHandle<()>, JobError> {
         if !matches!(
-            self.provider.task_ready(unit, lease_id),
+            self.provider.unit_ready(unit, lease_id),
             crate::compile_protocol::AppResponse::Ack
         ) {
-            return Err(TaskError::new("reserve_error", "remote task was not ready"));
+            return Err(JobError::new("reserve_error", "remote task was not ready"));
         }
         let plan = decode_plan(&job.plan_bytes)
-            .map_err(|error| TaskError::new("plan_error", error))?;
+            .map_err(|error| JobError::new("plan_error", error))?;
         let requester = self
             .provider
-            .task_entry(&unit)
+            .unit_entry(&unit)
             .map(|entry| entry.consumer)
-            .ok_or_else(|| TaskError::new("unit_missing", "task entry vanished"))?;
-        if let Err(error) = self.import_missing_units(&plan, &requester).await {
+            .ok_or_else(|| JobError::new("unit_missing", "task entry vanished"))?;
+        if let Err(error) = self.fetch_missing_units(&plan, &requester).await {
             self.provider
-                .fail_task(unit, ErrorCode::Internal, error.message.clone());
-            self.workspace.remove_unit_dir(&unit);
+                .fail_unit(unit, ErrorCode::Internal, error.message.clone());
+            self.workspace.remove_work_dir(&unit);
             return Err(error);
         }
         Ok(crate::pool::spawn_task(
@@ -277,7 +277,7 @@ impl Coordinator {
     }
 
     /// Import one unit from the recorded sources, then from the requester.
-    async fn import_unit_from(&self, unit: UnitHash, requester: &PeerId) -> bool {
+    async fn fetch_unit_from(&self, unit: UnitHash, requester: &PeerId) -> bool {
         let mut candidates: Vec<PeerId> = self
             .consumer
             .unit_sources_of(&unit)
@@ -321,18 +321,18 @@ impl Coordinator {
     ///
     /// The local path uses the same rule as the provider path: look in the local
     /// store, then in the recorded sources, then fail with `unit_missing`.
-    async fn import_local_deps(&self, job: &TaskJob) -> Result<(), TaskError> {
+    async fn fetch_missing_deps(&self, job: &UnitJob) -> Result<(), JobError> {
         let plan =
-            decode_plan(&job.plan_bytes).map_err(|error| TaskError::new("plan_error", error))?;
+            decode_plan(&job.plan_bytes).map_err(|error| JobError::new("plan_error", error))?;
         let mut seen = std::collections::HashSet::new();
         for dep in &plan.deps {
             if self.cache.has_unit(&dep.unit) || !seen.insert(dep.unit) {
                 continue;
             }
-            if self.import_unit(dep.unit).await.is_some() {
+            if self.fetch_unit(dep.unit).await.is_some() {
                 continue;
             }
-            return Err(TaskError::new(
+            return Err(JobError::new(
                 "unit_missing",
                 format!("unit {} for {}", hex_hash(&dep.unit.0), dep.path),
             ));
@@ -344,11 +344,11 @@ impl Coordinator {
     ///
     /// Dependencies are addressed by producing unit, so one import brings all
     /// artifacts of that unit along with it.
-    async fn import_missing_units(
+    async fn fetch_missing_units(
         &self,
-        plan: &TaskPlan,
+        plan: &UnitPlan,
         requester: &PeerId,
-    ) -> Result<(), TaskError> {
+    ) -> Result<(), JobError> {
         let mut seen = std::collections::HashSet::new();
         let mut missing = Vec::new();
         for dep in &plan.deps {
@@ -370,16 +370,16 @@ impl Coordinator {
         let mut imported = 0usize;
         for (unit, path) in &missing {
             if Instant::now() >= deadline {
-                return Err(TaskError::new(
+                return Err(JobError::new(
                     "unit_missing",
                     format!("import deadline reached for {}", hex_hash(&unit.0)),
                 ));
             }
-            if self.import_unit_from(*unit, requester).await {
+            if self.fetch_unit_from(*unit, requester).await {
                 imported += 1;
                 continue;
             }
-            return Err(TaskError::new(
+            return Err(JobError::new(
                 "unit_missing",
                 format!("unit {} for {}", hex_hash(&unit.0), path),
             ));
@@ -394,15 +394,15 @@ impl Coordinator {
         Ok(())
     }
 
-    pub(crate) fn fail_remote_queued(
+    pub(crate) fn fail_queued_unit(
         &self,
         unit: UnitHash,
         code: crate::compile_protocol::ErrorCode,
         message: impl Into<String>,
     ) {
         let message = message.into();
-        self.provider.fail_task(unit, code, message);
-        self.workspace.remove_unit_dir(&unit);
+        self.provider.fail_unit(unit, code, message);
+        self.workspace.remove_work_dir(&unit);
     }
 
     fn retry_provider(
@@ -421,9 +421,9 @@ impl Coordinator {
 
     pub(crate) async fn try_remote(
         &self,
-        job: &TaskJob,
+        job: &UnitJob,
         providers: Vec<PeerId>,
-    ) -> Option<Result<TaskResult, TaskError>> {
+    ) -> Option<Result<JobResult, JobError>> {
         let task = hex_hash(&job.unit.0);
         let transfer = RemoteTransfer::new(
             self.control.clone(),
@@ -492,7 +492,7 @@ impl Coordinator {
             };
 
             if let Err(error) = transfer
-                .upload_plan(&provider, unit, job.plan_hash, &job.plan_bytes)
+                .put_plan(&provider, unit, job.plan_hash, &job.plan_bytes)
                 .await
             {
                 let _ = control::send(
@@ -503,7 +503,7 @@ impl Coordinator {
                 )
                 .await;
                 self.retry_provider(&provider, &task, &format!("upload_error message={error}"));
-                return Some(Err(TaskError::new("upload_error", error)));
+                return Some(Err(JobError::new("put_error", error)));
             }
             match control::send(
                 &self.control,
@@ -544,7 +544,7 @@ impl Coordinator {
                         format!("provider={provider}"),
                     )
                     .emit();
-                    return Some(Ok(TaskResult {
+                    return Some(Ok(JobResult {
                         unit: job.unit,
                         exit_code: 0,
                         cache_hit: false,
@@ -566,7 +566,7 @@ impl Coordinator {
                         ),
                     )
                     .emit();
-                    return Some(Ok(TaskResult {
+                    return Some(Ok(JobResult {
                         unit: job.unit,
                         exit_code: 1,
                         cache_hit: false,
@@ -642,7 +642,7 @@ impl RemoteTransfer {
                 artifacts,
                 lease_id,
             } if cached_unit == unit => {
-                let result = self.import_artifacts(provider, unit, artifacts).await;
+                let result = self.fetch_artifacts(provider, unit, artifacts).await;
                 let _ = self
                     .send(provider, AppRequest::ResultAck { lease_id })
                     .await;
@@ -652,7 +652,7 @@ impl RemoteTransfer {
         }
     }
 
-    async fn upload_plan(
+    async fn put_plan(
         &self,
         provider: &PeerId,
         unit: UnitHash,
@@ -692,9 +692,9 @@ impl RemoteTransfer {
                 let response = self.send(provider, AppRequest::Status { unit }).await;
                 match response {
                     Ok(AppResponse::TaskStatus { state }) => match state {
-                        TaskState::Done { artifacts, .. } => {
+                        UnitState::Done { artifacts, .. } => {
                             let artifacts =
-                                match self.import_artifacts(provider, unit, artifacts).await {
+                                match self.fetch_artifacts(provider, unit, artifacts).await {
                                     Ok(artifacts) => artifacts,
                                     Err(_) => return RemoteOutcome::Retry,
                                 };
@@ -703,7 +703,7 @@ impl RemoteTransfer {
                                 .await;
                             return RemoteOutcome::Success(artifacts);
                         }
-                        TaskState::Failed {
+                        UnitState::Failed {
                             code,
                             message,
                             stdout,
@@ -721,8 +721,8 @@ impl RemoteTransfer {
                             }
                             return RemoteOutcome::Retry;
                         }
-                        TaskState::Cancelled => return RemoteOutcome::Retry,
-                        TaskState::Queued | TaskState::Running => {}
+                        UnitState::Cancelled => return RemoteOutcome::Retry,
+                        UnitState::Queued | UnitState::Running => {}
                     },
                     Ok(_) | Err(_) => return RemoteOutcome::Retry,
                 }
@@ -736,7 +736,7 @@ impl RemoteTransfer {
         }
     }
 
-    async fn import_artifacts(
+    async fn fetch_artifacts(
         &self,
         provider: &PeerId,
         unit: UnitHash,
@@ -744,7 +744,7 @@ impl RemoteTransfer {
     ) -> Result<Vec<ArtifactRef>, String> {
         for artifact in &artifacts {
             let bytes = self
-                .download_artifact(provider, unit, &artifact.path, artifact.size)
+                .fetch_artifact(provider, unit, &artifact.path, artifact.size)
                 .await?;
             if bytes.len() as u64 != artifact.size {
                 return Err("artifact size mismatch".into());
@@ -752,7 +752,7 @@ impl RemoteTransfer {
             let stored = self
                 .cache
                 .store()
-                .put_bytes(&unit, &artifact.path, &bytes)
+                .store_bytes(&unit, &artifact.path, &bytes)
                 .map_err(|e| e.to_string())?;
             if stored.checksum != artifact.checksum {
                 return Err("artifact checksum mismatch".into());
@@ -764,7 +764,7 @@ impl RemoteTransfer {
         Ok(artifacts)
     }
 
-    async fn download_artifact(
+    async fn fetch_artifact(
         &self,
         provider: &PeerId,
         unit: UnitHash,
@@ -813,7 +813,7 @@ mod tests {
     use crate::compile::manifest::{ActionManifest, MANIFEST_SCHEMA};
     use crate::compile_protocol::Envelope;
     use crate::control::{ControlPlane, new_control_handle, set};
-    use crate::protocol::{SidecarError, WhoamiInfo};
+    use crate::backend_protocol::{BackendError, WhoamiInfo};
     use crate::test_support::TempDir;
     use async_trait::async_trait;
     use std::collections::{BTreeMap, HashMap, HashSet};
@@ -886,9 +886,9 @@ mod tests {
             _service: &str,
             peer: &str,
             payload: Vec<u8>,
-        ) -> Result<Vec<u8>, SidecarError> {
+        ) -> Result<Vec<u8>, BackendError> {
             let envelope: Envelope<AppRequest> = ciborium::de::from_reader(payload.as_slice())
-                .map_err(|error| SidecarError::new("decode_error", error.to_string()))?;
+                .map_err(|error| BackendError::new("decode_error", error.to_string()))?;
             let request = envelope.body;
             self.requests
                 .lock()
@@ -933,15 +933,15 @@ mod tests {
             };
             let mut bytes = Vec::new();
             ciborium::ser::into_writer(&Envelope::new(reply), &mut bytes)
-                .map_err(|error| SidecarError::new("encode_error", error.to_string()))?;
+                .map_err(|error| BackendError::new("encode_error", error.to_string()))?;
             Ok(bytes)
         }
 
-        async fn whoami(&self) -> Result<WhoamiInfo, SidecarError> {
-            Err(SidecarError::new("unsupported", "whoami"))
+        async fn whoami(&self) -> Result<WhoamiInfo, BackendError> {
+            Err(BackendError::new("unsupported", "whoami"))
         }
 
-        async fn discover_providers(&self, _service: &str) -> Result<Vec<String>, SidecarError> {
+        async fn discover_providers(&self, _service: &str) -> Result<Vec<String>, BackendError> {
             Ok(Vec::new())
         }
     }
@@ -972,8 +972,8 @@ mod tests {
         UnitHash(Hash32([value; 32]))
     }
 
-    fn plan_with(units: &[UnitHash]) -> TaskPlan {
-        TaskPlan {
+    fn plan_with(units: &[UnitHash]) -> UnitPlan {
+        UnitPlan {
             schema: PLAN_SCHEMA,
             manifest: fixture_manifest(),
             inline: Vec::new(),
@@ -1010,7 +1010,7 @@ mod tests {
     }
 
     fn seed_local(cache: &UnitCache, unit: UnitHash, data: &[u8]) {
-        let stored = cache.store().put_bytes(&unit, "libdep.rlib", data).unwrap();
+        let stored = cache.store().store_bytes(&unit, "libdep.rlib", data).unwrap();
         cache
             .store_unit(
                 unit,
@@ -1032,7 +1032,7 @@ mod tests {
         seed_local(&cache, unit(1), b"already here");
 
         coordinator
-            .import_missing_units(&plan_with(&[unit(1)]), &requester())
+            .fetch_missing_units(&plan_with(&[unit(1)]), &requester())
             .await
             .unwrap();
 
@@ -1046,7 +1046,7 @@ mod tests {
         let (coordinator, cache, _consumer) = coordinator(&root, control.clone());
 
         coordinator
-            .import_missing_units(&plan_with(&[unit(2)]), &requester())
+            .fetch_missing_units(&plan_with(&[unit(2)]), &requester())
             .await
             .unwrap();
         let fetched = control.request_count();
@@ -1054,7 +1054,7 @@ mod tests {
         assert!(cache.lookup(&unit(2)).is_some());
 
         coordinator
-            .import_missing_units(&plan_with(&[unit(2)]), &requester())
+            .fetch_missing_units(&plan_with(&[unit(2)]), &requester())
             .await
             .unwrap();
         assert_eq!(
@@ -1072,7 +1072,7 @@ mod tests {
         let (coordinator, _cache, _consumer) = coordinator(&root, control);
 
         let error = coordinator
-            .import_missing_units(&plan_with(&[unit(3)]), &requester())
+            .fetch_missing_units(&plan_with(&[unit(3)]), &requester())
             .await
             .unwrap_err();
         assert_eq!(error.code, "unit_missing", "error: {error}");
@@ -1086,7 +1086,7 @@ mod tests {
         consumer.record_unit_source(unit(4), &PeerId::new("table"));
 
         coordinator
-            .import_missing_units(&plan_with(&[unit(4)]), &requester())
+            .fetch_missing_units(&plan_with(&[unit(4)]), &requester())
             .await
             .unwrap();
 
@@ -1103,20 +1103,20 @@ mod tests {
         let (coordinator, _cache, consumer) = coordinator(&root, control.clone());
         consumer.record_unit_source(unit(5), &PeerId::new("table"));
 
-        assert!(coordinator.import_unit(unit(5)).await.is_none());
+        assert!(coordinator.fetch_unit(unit(5)).await.is_none());
         assert!(consumer.unit_sources_of(&unit(5)).is_empty());
     }
 
-    fn job_with_deps(deps: &[UnitHash]) -> TaskJob {
+    fn job_with_deps(deps: &[UnitHash]) -> UnitJob {
         let plan = plan_with(deps);
         let plan_bytes = crate::compile::plan::encode_plan(&plan).unwrap();
-        TaskJob {
+        UnitJob {
             unit: unit(9),
             plan_hash: hash_bytes(&plan_bytes),
             plan_size: plan_bytes.len() as u64,
             plan_bytes,
             work_dir: std::path::PathBuf::new(),
-            requirements: crate::compile::TaskRequirements {
+            requirements: crate::compile::JobRequirements {
                 unit: unit(9),
                 plan_hash: hash_bytes(b"plan"),
                 toolchain: crate::compile::ToolchainRequirement {
@@ -1139,7 +1139,7 @@ mod tests {
         consumer.record_unit_source(unit(7), &PeerId::new("table"));
 
         coordinator
-            .import_local_deps(&job_with_deps(&[unit(7)]))
+            .fetch_missing_deps(&job_with_deps(&[unit(7)]))
             .await
             .unwrap();
 
@@ -1153,7 +1153,7 @@ mod tests {
         let (coordinator, _cache, _consumer) = coordinator(&root, control);
 
         let error = coordinator
-            .import_local_deps(&job_with_deps(&[unit(8)]))
+            .fetch_missing_deps(&job_with_deps(&[unit(8)]))
             .await
             .unwrap_err();
         assert_eq!(error.code, "unit_missing");
@@ -1166,7 +1166,7 @@ mod tests {
         let (coordinator, _cache, _consumer) = coordinator(&root, control);
 
         let error = coordinator
-            .import_missing_units(&plan_with(&[unit(6)]), &requester())
+            .fetch_missing_units(&plan_with(&[unit(6)]), &requester())
             .await
             .unwrap_err();
         assert_eq!(error.code, "unit_missing");

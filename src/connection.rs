@@ -19,9 +19,9 @@ use uuid::Uuid;
 
 use crate::control::ControlPlane;
 use crate::log::{LogLevel, LogStruct};
-use crate::protocol::{
+use crate::backend_protocol::{
     self, AddKeyResult, Message, PROTOCOL_VERSION, PqStatusResult, PublicIpInfo, QueryKeyResult,
-    RelayStatusResult, SidecarError, SuccessResult, WhoamiInfo,
+    RelayStatusResult, BackendError, SuccessResult, WhoamiInfo,
 };
 use crate::service::Dispatch;
 
@@ -29,7 +29,7 @@ use crate::service::Dispatch;
 /// `dispatcher.query_timeout_secs` (60s by default).
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(60);
 
-type PendingMap = Arc<StdMutex<HashMap<Uuid, oneshot::Sender<Result<Vec<u8>, SidecarError>>>>>;
+type PendingMap = Arc<StdMutex<HashMap<Uuid, oneshot::Sender<Result<Vec<u8>, BackendError>>>>>;
 
 struct Shared {
     writer: Mutex<OwnedWriteHalf>,
@@ -57,7 +57,7 @@ impl Drop for PendingGuard {
 }
 
 impl BackendClient {
-    async fn call(&self, id: Uuid, msg: Message) -> Result<Vec<u8>, SidecarError> {
+    async fn call(&self, id: Uuid, msg: Message) -> Result<Vec<u8>, BackendError> {
         let (tx, rx) = oneshot::channel();
         let guard = PendingGuard {
             pending: self.shared.pending.clone(),
@@ -66,21 +66,21 @@ impl BackendClient {
         self.shared
             .pending
             .lock()
-            .map_err(|_| SidecarError::new("internal", "pending lock poisoned"))?
+            .map_err(|_| BackendError::new("internal", "pending lock poisoned"))?
             .insert(id, tx);
 
         if let Err(e) = write_msg(&self.shared.writer, &msg).await {
             drop(guard);
-            return Err(SidecarError::new("io_error", e));
+            return Err(BackendError::new("io_error", e));
         }
 
         match timeout(self.timeout, rx).await {
             Ok(Ok(Ok(data))) => Ok(data),
             Ok(Ok(Err(e))) => Err(e),
-            Ok(Err(_)) => Err(SidecarError::new("node_gone", "response channel closed")),
+            Ok(Err(_)) => Err(BackendError::new("node_gone", "response channel closed")),
             Err(_) => {
                 drop(guard);
-                Err(SidecarError::new("timeout", "control command timed out"))
+                Err(BackendError::new("timeout", "control command timed out"))
             }
         }
     }
@@ -89,17 +89,17 @@ impl BackendClient {
         &self,
         id: Uuid,
         msg: Message,
-    ) -> Result<T, SidecarError> {
+    ) -> Result<T, BackendError> {
         let bytes = self.call(id, msg).await?;
         protocol::decode_result(&bytes)
     }
 
-    pub async fn list_services(&self) -> Result<Vec<String>, SidecarError> {
+    pub async fn list_services(&self) -> Result<Vec<String>, BackendError> {
         let id = Uuid::new_v4();
         self.call_result(id, Message::ListServices { id }).await
     }
 
-    pub async fn discover_providers(&self, service: &str) -> Result<Vec<String>, SidecarError> {
+    pub async fn discover_providers(&self, service: &str) -> Result<Vec<String>, BackendError> {
         let id = Uuid::new_v4();
         self.call_result(
             id,
@@ -111,49 +111,49 @@ impl BackendClient {
         .await
     }
 
-    pub async fn query_public_ip(&self) -> Result<PublicIpInfo, SidecarError> {
+    pub async fn query_public_ip(&self) -> Result<PublicIpInfo, BackendError> {
         let id = Uuid::new_v4();
         self.call_result(id, Message::QueryPublicIp { id }).await
     }
 
-    pub async fn whoami(&self) -> Result<WhoamiInfo, SidecarError> {
+    pub async fn whoami(&self) -> Result<WhoamiInfo, BackendError> {
         let id = Uuid::new_v4();
         self.call_result(id, Message::Whoami { id }).await
     }
 
-    pub async fn reconnect_bootstrap(&self) -> Result<SuccessResult, SidecarError> {
+    pub async fn reconnect_bootstrap(&self) -> Result<SuccessResult, BackendError> {
         let id = Uuid::new_v4();
         self.call_result(id, Message::ReconnectBootstrap { id })
             .await
     }
 
-    pub async fn reannounce_services(&self) -> Result<SuccessResult, SidecarError> {
+    pub async fn reannounce_services(&self) -> Result<SuccessResult, BackendError> {
         let id = Uuid::new_v4();
         self.call_result(id, Message::ReannounceServices { id })
             .await
     }
 
-    pub async fn reload_config(&self) -> Result<SuccessResult, SidecarError> {
+    pub async fn reload_config(&self) -> Result<SuccessResult, BackendError> {
         let id = Uuid::new_v4();
         self.call_result(id, Message::ReloadConfig { id }).await
     }
 
-    pub async fn relay_status(&self) -> Result<RelayStatusResult, SidecarError> {
+    pub async fn relay_status(&self) -> Result<RelayStatusResult, BackendError> {
         let id = Uuid::new_v4();
         self.call_result(id, Message::RelayStatus { id }).await
     }
 
-    pub async fn pq_status(&self) -> Result<PqStatusResult, SidecarError> {
+    pub async fn pq_status(&self) -> Result<PqStatusResult, BackendError> {
         let id = Uuid::new_v4();
         self.call_result(id, Message::PqStatus { id }).await
     }
 
-    pub async fn auth_status(&self) -> Result<serde_json::Value, SidecarError> {
+    pub async fn auth_status(&self) -> Result<serde_json::Value, BackendError> {
         let id = Uuid::new_v4();
         self.call_result(id, Message::AuthStatus { id }).await
     }
 
-    pub async fn refresh_cache(&self) -> Result<serde_json::Value, SidecarError> {
+    pub async fn refresh_cache(&self) -> Result<serde_json::Value, BackendError> {
         let id = Uuid::new_v4();
         self.call_result(id, Message::RefreshCache { id }).await
     }
@@ -163,7 +163,7 @@ impl BackendClient {
         key: &str,
         providing: bool,
         record: bool,
-    ) -> Result<serde_json::Value, SidecarError> {
+    ) -> Result<serde_json::Value, BackendError> {
         let id = Uuid::new_v4();
         self.call_result(
             id,
@@ -177,7 +177,7 @@ impl BackendClient {
         .await
     }
 
-    pub async fn query_key(&self, key: &str) -> Result<QueryKeyResult, SidecarError> {
+    pub async fn query_key(&self, key: &str) -> Result<QueryKeyResult, BackendError> {
         let id = Uuid::new_v4();
         self.call_result(
             id,
@@ -194,7 +194,7 @@ impl BackendClient {
         key: &str,
         value: Option<Vec<u8>>,
         providing: bool,
-    ) -> Result<AddKeyResult, SidecarError> {
+    ) -> Result<AddKeyResult, BackendError> {
         let id = Uuid::new_v4();
         self.call_result(
             id,
@@ -212,7 +212,7 @@ impl BackendClient {
         &self,
         service: &str,
         payload: Vec<u8>,
-    ) -> Result<Vec<u8>, SidecarError> {
+    ) -> Result<Vec<u8>, BackendError> {
         let id = Uuid::new_v4();
         self.call(
             id,
@@ -230,7 +230,7 @@ impl BackendClient {
         service: &str,
         peer: &str,
         payload: Vec<u8>,
-    ) -> Result<Vec<u8>, SidecarError> {
+    ) -> Result<Vec<u8>, BackendError> {
         let id = Uuid::new_v4();
         self.call(
             id,
@@ -245,7 +245,7 @@ impl BackendClient {
     }
 }
 
-pub(crate) type PendingSender = oneshot::Sender<Result<Vec<u8>, SidecarError>>;
+pub(crate) type PendingSender = oneshot::Sender<Result<Vec<u8>, BackendError>>;
 
 impl BackendClient {
     pub(crate) fn new(writer: OwnedWriteHalf, timeout: Duration) -> Self {
@@ -407,7 +407,7 @@ async fn read_loop<D: Dispatch>(
                                     Ok(result.unwrap_or_default())
                                 } else {
                                     Err(error.unwrap_or_else(|| {
-                                        SidecarError::new("backend_error", "unknown error")
+                                        BackendError::new("backend_error", "unknown error")
                                     }))
                                 };
                                 let _ = tx.send(outcome);
@@ -660,7 +660,7 @@ mod tests {
             Arc::new(crate::workspace::Workspace::new(std::env::temp_dir())),
             crate::config::ConfigHandle::new(crate::config::ServiceConfig::default()),
             crate::control::new_control_handle(),
-            Arc::new(crate::scheduler::TaskQueue::new()),
+            Arc::new(crate::scheduler::JobQueue::new()),
         );
         let read_task = tokio::spawn(read_loop(
             r,

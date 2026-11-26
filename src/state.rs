@@ -7,7 +7,7 @@ use crate::compile_protocol::PeerId;
 use crate::config::{ConfigHandle, ServiceConfig};
 use crate::control::{self, ControlHandle, ControlPlane};
 use crate::pool::{Consumer, Provider};
-use crate::scheduler::TaskQueue;
+use crate::scheduler::JobQueue;
 use crate::workspace::Workspace;
 
 /// Shared state handed to the connection, pool runtime, and local compiler.
@@ -19,7 +19,7 @@ pub struct AppState {
     pub workspace: Arc<Workspace>,
     pub config: ConfigHandle,
     pub control: ControlHandle,
-    pub task_queue: Arc<TaskQueue>,
+    pub task_queue: Arc<JobQueue>,
 }
 
 impl AppState {
@@ -30,7 +30,7 @@ impl AppState {
         workspace: Arc<Workspace>,
         config: ConfigHandle,
         control: ControlHandle,
-        task_queue: Arc<TaskQueue>,
+        task_queue: Arc<JobQueue>,
     ) -> Self {
         Self {
             provider,

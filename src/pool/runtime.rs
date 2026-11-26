@@ -357,23 +357,23 @@ mod tests {
 
     use crate::compile_protocol::{AppRequest, AppResponse, Envelope};
     use crate::control::new_control_handle;
-    use crate::protocol::{SidecarError, WhoamiInfo};
+    use crate::backend_protocol::{BackendError, WhoamiInfo};
 
     struct MockControl {
         sent: Mutex<Vec<(PeerId, AppRequest)>>,
         service_names: Mutex<Vec<String>>,
-        responses: Mutex<VecDeque<Result<AppResponse, SidecarError>>>,
-        discoveries: Mutex<VecDeque<Result<Vec<String>, SidecarError>>>,
+        responses: Mutex<VecDeque<Result<AppResponse, BackendError>>>,
+        discoveries: Mutex<VecDeque<Result<Vec<String>, BackendError>>>,
     }
 
     impl MockControl {
-        fn new(responses: Vec<Result<AppResponse, SidecarError>>) -> Self {
+        fn new(responses: Vec<Result<AppResponse, BackendError>>) -> Self {
             Self::with_discoveries(responses, Vec::new())
         }
 
         fn with_discoveries(
-            responses: Vec<Result<AppResponse, SidecarError>>,
-            discoveries: Vec<Result<Vec<String>, SidecarError>>,
+            responses: Vec<Result<AppResponse, BackendError>>,
+            discoveries: Vec<Result<Vec<String>, BackendError>>,
         ) -> Self {
             Self {
                 sent: Mutex::new(Vec::new()),
@@ -399,9 +399,9 @@ mod tests {
             service: &str,
             peer: &str,
             payload: Vec<u8>,
-        ) -> Result<Vec<u8>, SidecarError> {
+        ) -> Result<Vec<u8>, BackendError> {
             let envelope: Envelope<AppRequest> = ciborium::de::from_reader(payload.as_slice())
-                .map_err(|e| SidecarError::new("decode_error", e.to_string()))?;
+                .map_err(|e| BackendError::new("decode_error", e.to_string()))?;
             self.service_names.lock().unwrap().push(service.to_string());
             self.sent
                 .lock()
@@ -415,11 +415,11 @@ mod tests {
                 .unwrap_or(Ok(AppResponse::Ack))?;
             let mut bytes = Vec::new();
             ciborium::ser::into_writer(&Envelope::new(response), &mut bytes)
-                .map_err(|e| SidecarError::new("encode_error", e.to_string()))?;
+                .map_err(|e| BackendError::new("encode_error", e.to_string()))?;
             Ok(bytes)
         }
 
-        async fn whoami(&self) -> Result<WhoamiInfo, SidecarError> {
+        async fn whoami(&self) -> Result<WhoamiInfo, BackendError> {
             Ok(WhoamiInfo {
                 peer_id: "mock".into(),
                 name: String::new(),
@@ -427,7 +427,7 @@ mod tests {
             })
         }
 
-        async fn discover_providers(&self, service: &str) -> Result<Vec<String>, SidecarError> {
+        async fn discover_providers(&self, service: &str) -> Result<Vec<String>, BackendError> {
             self.service_names.lock().unwrap().push(service.to_string());
             self.discoveries
                 .lock()
@@ -457,7 +457,7 @@ mod tests {
         assert_eq!(provider.subscription_count(), 1);
 
         provider.subscribe(PeerId::new("consumer-2"));
-        let control = Arc::new(MockControl::new(vec![Err(SidecarError::new("io", "down"))]));
+        let control = Arc::new(MockControl::new(vec![Err(BackendError::new("io", "down"))]));
         let handle = control_with(control);
         let sent = publish_due(&handle, "rustc-pool", &provider, 30_000).await;
         assert_eq!(sent, 0);
@@ -524,7 +524,7 @@ mod tests {
             ..SubscriptionConfig::default()
         };
         let control = Arc::new(MockControl::with_discoveries(
-            vec![Err(SidecarError::new("io", "down"))],
+            vec![Err(BackendError::new("io", "down"))],
             vec![Ok(vec!["a".into()])],
         ));
         let handle = control_with(control);

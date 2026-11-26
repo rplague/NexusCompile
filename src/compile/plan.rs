@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use crate::compile::hash::{hash_file, hex_hash};
 use crate::compile::manifest::ActionManifest;
 use crate::compile::unit_cache::UnitCache;
-use crate::compile::{TaskError, TaskRequirements, ToolchainRequirement, review_task};
+use crate::compile::{JobError, JobRequirements, ToolchainRequirement, review_task};
 use crate::compile_protocol::{Hash32, UnitHash};
 use crate::log::{LogLevel, LogStruct};
 use crate::util::args;
@@ -42,21 +42,21 @@ pub struct UnitRef {
 /// The inputs of one unit: its own sources inline, its dependency artifacts by
 /// producing unit.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TaskPlan {
+pub struct UnitPlan {
     pub schema: u16,
     pub manifest: ActionManifest,
     pub inline: Vec<InlineFile>,
     pub deps: Vec<UnitRef>,
 }
 
-pub fn encode_plan(plan: &TaskPlan) -> Result<Vec<u8>, String> {
+pub fn encode_plan(plan: &UnitPlan) -> Result<Vec<u8>, String> {
     let mut bytes = Vec::new();
     ciborium::ser::into_writer(plan, &mut bytes).map_err(|e| format!("encode unit plan: {e}"))?;
     Ok(bytes)
 }
 
-pub fn decode_plan(bytes: &[u8]) -> Result<TaskPlan, String> {
-    let plan: TaskPlan =
+pub fn decode_plan(bytes: &[u8]) -> Result<UnitPlan, String> {
+    let plan: UnitPlan =
         ciborium::de::from_reader(bytes).map_err(|e| format!("decode unit plan: {e}"))?;
     if plan.schema != PLAN_SCHEMA {
         return Err(format!("unsupported unit plan schema {}", plan.schema));
@@ -71,7 +71,7 @@ pub fn build_plan(
     args: &[String],
     env: &HashMap<String, String>,
     manifest: &ActionManifest,
-) -> Result<TaskPlan, String> {
+) -> Result<UnitPlan, String> {
     let manifest_dir = env
         .get("CARGO_MANIFEST_DIR")
         .map(PathBuf::from)
@@ -160,7 +160,7 @@ pub fn build_plan(
         });
     }
 
-    Ok(TaskPlan {
+    Ok(UnitPlan {
         schema: PLAN_SCHEMA,
         manifest: manifest.clone(),
         inline,
@@ -170,7 +170,7 @@ pub fn build_plan(
 
 /// Materialize a unit plan: sources from the plan, dependency artifacts from
 /// the unit store.
-pub fn materialize_plan(plan: &TaskPlan, cache: &UnitCache, root: &Path) -> io::Result<()> {
+pub fn materialize_plan(plan: &UnitPlan, cache: &UnitCache, root: &Path) -> io::Result<()> {
     fs::create_dir_all(root.join("deps/dependency"))?;
     fs::create_dir_all(root.join("deps/native"))?;
     for file in &plan.inline {
@@ -220,7 +220,7 @@ pub fn materialize_plan(plan: &TaskPlan, cache: &UnitCache, root: &Path) -> io::
 
 /// Rewrite `--extern` paths to the actual file names materialized from a plan.
 #[derive(Debug)]
-pub struct PreparedTask {
+pub struct RustcInvocation {
     pub cwd: PathBuf,
     pub args: Vec<String>,
     pub env: HashMap<String, String>,
@@ -229,24 +229,24 @@ pub struct PreparedTask {
 
 /// A task that has been accepted into the queue but not yet decoded.
 #[derive(Debug)]
-pub struct TaskJob {
+pub struct UnitJob {
     pub unit: UnitHash,
     pub plan_hash: Hash32,
     pub plan_size: u64,
     pub plan_bytes: Vec<u8>,
     pub work_dir: PathBuf,
-    pub requirements: TaskRequirements,
+    pub requirements: JobRequirements,
 }
 
 /// A decoded task, materialized into its work directory.
 #[derive(Debug)]
 pub struct PreparedJob {
     pub manifest: ActionManifest,
-    pub prepared: PreparedTask,
+    pub invocation: RustcInvocation,
     pub file_count: usize,
 }
 
-impl TaskJob {
+impl UnitJob {
     pub fn from_plan_file(
         plan_path: &Path,
         unit: UnitHash,
@@ -255,19 +255,19 @@ impl TaskJob {
         work_dir: PathBuf,
         toolchain_id: String,
         target: String,
-    ) -> Result<Self, TaskError> {
+    ) -> Result<Self, JobError> {
         let metadata = fs::metadata(plan_path)
-            .map_err(|error| TaskError::new("plan_error", format!("read unit plan: {error}")))?;
+            .map_err(|error| JobError::new("plan_error", format!("read unit plan: {error}")))?;
         if metadata.len() != plan_len {
-            return Err(TaskError::new("plan_error", "plan size mismatch"));
+            return Err(JobError::new("plan_error", "plan size mismatch"));
         }
         let (actual_hash, _) = hash_file(plan_path)
-            .map_err(|error| TaskError::new("plan_error", format!("hash unit plan: {error}")))?;
+            .map_err(|error| JobError::new("plan_error", format!("hash unit plan: {error}")))?;
         if actual_hash != plan_hash {
-            return Err(TaskError::new("plan_error", "plan hash mismatch"));
+            return Err(JobError::new("plan_error", "plan hash mismatch"));
         }
         let plan_bytes = fs::read(plan_path)
-            .map_err(|error| TaskError::new("plan_error", format!("read unit plan: {error}")))?;
+            .map_err(|error| JobError::new("plan_error", format!("read unit plan: {error}")))?;
 
         Ok(Self {
             unit,
@@ -275,7 +275,7 @@ impl TaskJob {
             plan_size: plan_len,
             plan_bytes,
             work_dir,
-            requirements: TaskRequirements {
+            requirements: JobRequirements {
                 unit,
                 plan_hash,
                 toolchain: ToolchainRequirement {
@@ -288,13 +288,13 @@ impl TaskJob {
     }
 
     /// Decode, validate, and materialize the plan. Called once a slot is assigned.
-    pub fn prepare(&self, cache: &UnitCache) -> Result<PreparedJob, TaskError> {
+    pub fn prepare(&self, cache: &UnitCache) -> Result<PreparedJob, JobError> {
         let plan = decode_plan(&self.plan_bytes)
-            .map_err(|error| TaskError::new("plan_error", error))?;
+            .map_err(|error| JobError::new("plan_error", error))?;
         let digest = plan
             .manifest
             .digest()
-            .map_err(|error| TaskError::new("manifest_error", error.to_string()))?;
+            .map_err(|error| JobError::new("manifest_error", error.to_string()))?;
         if std::env::var_os("NEXUSCOMPILE_SCAN_LOG").is_some() {
             LogStruct::new(
                 LogLevel::Debug,
@@ -308,10 +308,10 @@ impl TaskJob {
             .emit();
         }
         if UnitHash(digest) != self.unit {
-            return Err(TaskError::new("manifest_error", "manifest digest mismatch"));
+            return Err(JobError::new("manifest_error", "manifest digest mismatch"));
         }
         review_task(&plan.manifest, self.plan_hash)
-            .map_err(|error| TaskError::new(error.code, error.message))?;
+            .map_err(|error| JobError::new(error.code, error.message))?;
 
         let work_out = self.work_dir.join("out");
         let work_extern = self.work_dir.join("extern");
@@ -321,21 +321,21 @@ impl TaskJob {
             .and_then(|_| fs::create_dir_all(&work_extern))
             .and_then(|_| fs::create_dir_all(self.work_dir.join("target")))
             .map_err(|error| {
-                TaskError::new("plan_error", format!("materialize plan: {error}"))
+                JobError::new("plan_error", format!("materialize plan: {error}"))
             })?;
-        let prepared = prepare_task(&plan.manifest, &self.work_dir)
-            .map_err(|error| TaskError::new("plan_error", error))?;
+        let invocation = prepare_invocation(&plan.manifest, &self.work_dir)
+            .map_err(|error| JobError::new("plan_error", error))?;
 
         let file_count = plan.inline.len() + plan.deps.len();
         Ok(PreparedJob {
             manifest: plan.manifest,
-            prepared,
+            invocation,
             file_count,
         })
     }
 }
 
-pub fn prepare_task(manifest: &ActionManifest, work: &Path) -> Result<PreparedTask, String> {
+pub fn prepare_invocation(manifest: &ActionManifest, work: &Path) -> Result<RustcInvocation, String> {
     let work_pkg = work.join("pkg");
     let work_out = work.join("out");
     let work_extern = work.join("extern");
@@ -414,7 +414,7 @@ pub fn prepare_task(manifest: &ActionManifest, work: &Path) -> Result<PreparedTa
         index += 1;
     }
 
-    Ok(PreparedTask {
+    Ok(RustcInvocation {
         cwd,
         args,
         env,
@@ -570,8 +570,8 @@ mod tests {
         }
     }
 
-    fn plan(schema: u16, path: &str) -> TaskPlan {
-        TaskPlan {
+    fn plan(schema: u16, path: &str) -> UnitPlan {
+        UnitPlan {
             schema,
             manifest: manifest(),
             inline: vec![InlineFile {
@@ -603,7 +603,7 @@ mod tests {
 
     #[test]
     fn plan_splits_sources_from_artifacts() {
-        use crate::compile::manifest::InputBlob;
+        use crate::compile::manifest::UnitInput;
 
         let root = TempDir::new("plan-split");
         let project = root.join("project");
@@ -616,17 +616,17 @@ mod tests {
 
         let mut manifest = manifest();
         manifest.inputs = vec![
-            InputBlob {
+            UnitInput {
                 path: "pkg/src/lib.rs".into(),
                 unit: None,
                 size: 0,
             },
-            InputBlob {
+            UnitInput {
                 path: "pkg/src/a.rs".into(),
                 unit: None,
                 size: 0,
             },
-            InputBlob {
+            UnitInput {
                 path: "deps/dependency/libdep.rlib".into(),
                 unit: Some(UnitHash(Hash32([3; 32]))),
                 size: 0,
@@ -677,7 +677,7 @@ mod tests {
         let work = root.join("work");
         let cache = cache_for(&root);
         let dep = UnitHash(Hash32([7; 32]));
-        let stored = cache.store().put_bytes(&dep, "libdep.rlib", b"rlib bytes").unwrap();
+        let stored = cache.store().store_bytes(&dep, "libdep.rlib", b"rlib bytes").unwrap();
         cache
             .store_unit(
                 dep,
@@ -731,7 +731,7 @@ mod tests {
         fs::create_dir_all(work.join("extern")).unwrap();
         fs::write(work.join("pkg/src/lib.rs"), "pub fn f() {}\n").unwrap();
 
-        let prepared = prepare_task(&manifest(), &work).unwrap();
+        let prepared = prepare_invocation(&manifest(), &work).unwrap();
         assert_eq!(prepared.cwd, work.join("pkg"));
         assert_eq!(prepared.out_dir, work.join("out"));
 
@@ -767,7 +767,7 @@ mod tests {
         let work = root.join("work");
         let cache = cache_for(&root);
 
-        let job = TaskJob::from_plan_file(
+        let job = UnitJob::from_plan_file(
             &plan_path,
             unit,
             hash,
@@ -795,7 +795,7 @@ mod tests {
         let work = root.join("work");
         let cache = cache_for(&root);
 
-        let job = TaskJob::from_plan_file(
+        let job = UnitJob::from_plan_file(
             &plan_path,
             unit,
             hash,
@@ -809,7 +809,7 @@ mod tests {
         assert!(!work.exists(), "绑定入队时不应展开文件");
         let prepared = job.prepare(&cache).unwrap();
         assert!(work.exists(), "分配到 slot 后才展开");
-        assert!(prepared.prepared.out_dir.is_dir());
+        assert!(prepared.invocation.out_dir.is_dir());
     }
 
     #[test]
@@ -825,7 +825,7 @@ mod tests {
         let len = bytes.len() as u64;
         let work = root.join("work");
 
-        let job = TaskJob::from_plan_file(
+        let job = UnitJob::from_plan_file(
             &plan_path,
             unit,
             hash,
@@ -838,7 +838,7 @@ mod tests {
         assert_eq!(job.unit, unit);
         assert_eq!(job.plan_bytes, bytes);
 
-        let error = TaskJob::from_plan_file(
+        let error = UnitJob::from_plan_file(
             &plan_path,
             unit,
             Hash32([9; 32]),
@@ -850,7 +850,7 @@ mod tests {
         .unwrap_err();
         assert_eq!(error.code, "plan_error");
 
-        let error = TaskJob::from_plan_file(
+        let error = UnitJob::from_plan_file(
             &plan_path,
             unit,
             hash,

@@ -16,8 +16,8 @@ mod local_remote {
     use std::fs;
     use std::path::{Path, PathBuf};
 
-    use crate::compile::TaskSource;
-    use crate::compile::plan::{TaskJob, build_plan, encode_plan};
+    use crate::compile::JobSource;
+    use crate::compile::plan::{UnitJob, build_plan, encode_plan};
     use crate::compile::unit_cache::UnitCache;
     use crate::compile::executor;
     use crate::compile::hash::{hash_bytes, hash_file};
@@ -28,11 +28,11 @@ mod local_remote {
     use crate::remote::Coordinator;
     use crate::workspace::Workspace;
 
-    fn project(tag: &str) -> (crate::test_support::TempDir, PathBuf, TaskJob) {
+    fn project(tag: &str) -> (crate::test_support::TempDir, PathBuf, UnitJob) {
         project_with(tag, "demo")
     }
 
-    fn project_with(tag: &str, name: &str) -> (crate::test_support::TempDir, PathBuf, TaskJob) {
+    fn project_with(tag: &str, name: &str) -> (crate::test_support::TempDir, PathBuf, UnitJob) {
         let root = crate::test_support::TempDir::new(tag);
         let project = root.join("project");
         let out = project.join("out");
@@ -74,7 +74,7 @@ mod local_remote {
         fs::write(&plan_path, &plan_bytes).unwrap();
         let plan_hash = hash_bytes(&plan_bytes);
         let (_, plan_len) = hash_file(&plan_path).unwrap();
-        let job = TaskJob::from_plan_file(
+        let job = UnitJob::from_plan_file(
             &plan_path,
             unit,
             plan_hash,
@@ -94,10 +94,10 @@ mod local_remote {
         let workspace = Workspace::new(&cache_dir);
 
         let first =
-            executor::execute_job(&job, "rustc", &cache, &workspace, TaskSource::Local).unwrap();
+            executor::execute_job(&job, "rustc", &cache, &workspace, JobSource::Local).unwrap();
         assert_eq!(first.exit_code, 0);
         assert!(!first.cache_hit);
-        assert!(job.prepare(&cache).unwrap().prepared.out_dir.join("libdemo.rlib").is_file());
+        assert!(job.prepare(&cache).unwrap().invocation.out_dir.join("libdemo.rlib").is_file());
         assert!(cache.lookup(&job.unit).is_some());
     }
 
@@ -109,7 +109,7 @@ mod local_remote {
             .unwrap();
         let unit = UnitHash(hash_bytes(name.as_bytes()));
         let bytes = fs::read(path).unwrap();
-        let stored = cache.store().put_bytes(&unit, &name, &bytes).unwrap();
+        let stored = cache.store().store_bytes(&unit, &name, &bytes).unwrap();
         cache
             .store_unit(
                 unit,
@@ -239,7 +239,7 @@ mod local_remote {
         fs::write(&plan_path, &plan_bytes).unwrap();
         let plan_hash = hash_bytes(&plan_bytes);
         let (_, plan_len) = hash_file(&plan_path).unwrap();
-        let job = TaskJob::from_plan_file(
+        let job = UnitJob::from_plan_file(
             &plan_path,
             unit,
             plan_hash,
@@ -252,9 +252,9 @@ mod local_remote {
 
         let workspace = Workspace::new(&root.join("cache"));
         let result =
-            executor::execute_job(&job, "rustc", &cache, &workspace, TaskSource::Local).unwrap();
+            executor::execute_job(&job, "rustc", &cache, &workspace, JobSource::Local).unwrap();
         assert_eq!(result.exit_code, 0);
-        assert!(job.prepare(&cache).unwrap().prepared.out_dir.join("libdemo.rlib").is_file());
+        assert!(job.prepare(&cache).unwrap().invocation.out_dir.join("libdemo.rlib").is_file());
     }
 
     #[tokio::test]
@@ -284,7 +284,7 @@ mod local_remote {
         assert_eq!(result.exit_code, 0);
         assert!(!result.cache_hit);
         assert!(cache.lookup(&unit).is_some());
-        assert!(provider.task_entry(&unit).is_none());
+        assert!(provider.unit_entry(&unit).is_none());
     }
 
     #[tokio::test]
@@ -293,7 +293,7 @@ mod local_remote {
         let cache = Arc::new(UnitCache::open(&cache_dir, 32 * 1024 * 1024).unwrap());
         let workspace = Arc::new(Workspace::new(&cache_dir));
         let provider = Arc::new(Provider::new(PeerId::new("local"), 1));
-        let queue = Arc::new(crate::scheduler::TaskQueue::new());
+        let queue = Arc::new(crate::scheduler::JobQueue::new());
         let coordinator = Arc::new(Coordinator::new(
             provider.clone(),
             Arc::new(Consumer::new()),
@@ -302,7 +302,7 @@ mod local_remote {
             new_control_handle(),
             ServiceConfig::default(),
         ));
-        let scheduler = Arc::new(crate::scheduler::TaskScheduler::new(
+        let scheduler = Arc::new(crate::scheduler::JobScheduler::new(
             queue.clone(),
             coordinator,
         ));
@@ -310,10 +310,10 @@ mod local_remote {
         let scheduler_task = tokio::spawn(scheduler.run(shutdown_rx));
 
         let (reply_tx, reply_rx) = oneshot::channel();
-        queue.push_back(crate::scheduler::QueuedTask {
+        queue.push_back(crate::scheduler::QueuedJob {
             job,
-            origin: crate::scheduler::TaskOrigin::Local,
-            reply: crate::scheduler::TaskReply::Local(reply_tx),
+            origin: crate::scheduler::JobOrigin::Local,
+            reply: crate::scheduler::JobReply::Local(reply_tx),
             rustc: None,
         });
 
@@ -376,7 +376,7 @@ mod local_remote {
             control,
             ServiceConfig::default(),
         );
-        let artifacts = coordinator.import_unit(unit).await.expect("unit import");
+        let artifacts = coordinator.fetch_unit(unit).await.expect("unit import");
         assert_eq!(artifacts.len(), 1);
         assert!(cache.lookup(&unit).is_some());
         assert_eq!(mock.sent().len(), 3);
@@ -409,7 +409,7 @@ mod local_remote {
             control,
             ServiceConfig::default(),
         );
-        assert!(coordinator.import_unit(unit).await.is_none());
+        assert!(coordinator.fetch_unit(unit).await.is_none());
         assert_eq!(mock.sent().len(), 1);
         assert!(consumer.unit_sources_of(&unit).is_empty());
     }
@@ -421,7 +421,7 @@ mod local_remote {
         let workspace = Arc::new(Workspace::new(&cache_dir));
 
         let unit = job.unit;
-        let out_dir = job.prepare(&cache).unwrap().prepared.out_dir.clone();
+        let out_dir = job.prepare(&cache).unwrap().invocation.out_dir.clone();
         let payload = b"remote rlib bytes";
         let artifact = ArtifactRef {
             path: "libdemo.rlib".into(),
@@ -463,7 +463,7 @@ mod local_remote {
             control,
             ServiceConfig::default(),
         );
-        let artifacts = coordinator.import_unit(unit).await.expect("unit import");
+        let artifacts = coordinator.fetch_unit(unit).await.expect("unit import");
         assert_eq!(artifacts.len(), 1);
         assert!(!out_dir.join("libdemo.rlib").exists());
         assert!(cache.lookup(&unit).is_some());
@@ -478,7 +478,7 @@ mod local_remote {
         let cache = Arc::new(UnitCache::open(&cache_dir, 32 * 1024 * 1024).unwrap());
         let workspace = Arc::new(Workspace::new(&cache_dir));
         let provider = Arc::new(Provider::new(PeerId::new("local"), 1));
-        let queue = Arc::new(crate::scheduler::TaskQueue::new());
+        let queue = Arc::new(crate::scheduler::JobQueue::new());
         let coordinator = Arc::new(Coordinator::new(
             provider.clone(),
             Arc::new(Consumer::new()),
@@ -487,17 +487,17 @@ mod local_remote {
             new_control_handle(),
             ServiceConfig::default(),
         ));
-        let scheduler = Arc::new(crate::scheduler::TaskScheduler::new(queue.clone(), coordinator));
+        let scheduler = Arc::new(crate::scheduler::JobScheduler::new(queue.clone(), coordinator));
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let handle = tokio::spawn(scheduler.run(shutdown_rx));
 
         let mut replies = Vec::new();
         for job in [job0, job1, job2] {
             let (tx, rx) = oneshot::channel();
-            queue.push_back(crate::scheduler::QueuedTask {
+            queue.push_back(crate::scheduler::QueuedJob {
                 job,
-                origin: crate::scheduler::TaskOrigin::Local,
-                reply: crate::scheduler::TaskReply::Local(tx),
+                origin: crate::scheduler::JobOrigin::Local,
+                reply: crate::scheduler::JobReply::Local(tx),
                 rustc: None,
             });
             replies.push(rx);
@@ -522,7 +522,7 @@ mod local_remote {
         let workspace = Arc::new(Workspace::new(&cache_dir));
         let provider = Arc::new(Provider::new(PeerId::new("local"), 1));
         provider.set_capacity(1, 0);
-        let queue = Arc::new(crate::scheduler::TaskQueue::new());
+        let queue = Arc::new(crate::scheduler::JobQueue::new());
         let coordinator = Arc::new(Coordinator::new(
             provider.clone(),
             Arc::new(Consumer::new()),
@@ -531,15 +531,15 @@ mod local_remote {
             new_control_handle(),
             ServiceConfig::default(),
         ));
-        let scheduler = Arc::new(crate::scheduler::TaskScheduler::new(queue.clone(), coordinator));
+        let scheduler = Arc::new(crate::scheduler::JobScheduler::new(queue.clone(), coordinator));
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let handle = tokio::spawn(scheduler.run(shutdown_rx));
 
         let (tx, rx) = oneshot::channel();
-        queue.push_back(crate::scheduler::QueuedTask {
+        queue.push_back(crate::scheduler::QueuedJob {
             job,
-            origin: crate::scheduler::TaskOrigin::Local,
-            reply: crate::scheduler::TaskReply::Local(tx),
+            origin: crate::scheduler::JobOrigin::Local,
+            reply: crate::scheduler::JobReply::Local(tx),
             rustc: None,
         });
 
