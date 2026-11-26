@@ -414,7 +414,7 @@ impl Coordinator {
         LogStruct::new(
             LogLevel::Debug,
             "远端重试",
-            format!("provider={provider} action={task} reason={reason}"),
+            format!("provider={provider} unit={task} reason={reason}"),
         )
         .emit();
     }
@@ -437,7 +437,7 @@ impl Coordinator {
                 LogLevel::Debug,
                 "远端编译",
                 format!(
-                    "尝试 provider={provider}, action={}",
+                    "尝试 provider={provider}, unit={}",
                     &hex_hash(&job.unit.0)[..8]
                 ),
             )
@@ -559,7 +559,7 @@ impl Coordinator {
                         LogLevel::Error,
                         "远端编译失败",
                         format!(
-                            "source=remote provider={provider} action={} stdout_bytes={} stderr_bytes={}",
+                            "source=remote provider={provider} unit={} stdout_bytes={} stderr_bytes={}",
                             hex_hash(&job.unit.0),
                             stdout.len(),
                             stderr.len()

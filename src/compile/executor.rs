@@ -54,7 +54,7 @@ pub fn execute_job(
         LogLevel::Debug,
         topic,
         format!(
-            "action={digest_prefix}, crate={}",
+            "unit={digest_prefix}, crate={}",
             args::value(&task.args, "--crate-name").unwrap_or_default()
         ),
     )
@@ -111,24 +111,24 @@ pub fn execute_job(
 
     if let Err(error) = rewrite_dep_info_files(&staging_out, &task.out_dir) {
         let _ = fs::remove_dir_all(&staging);
-        return Err(TaskError::new("output_error", error.to_string()));
+        return Err(TaskError::new("artifact_error", error.to_string()));
     }
 
     let artifacts = match cache.collect_artifacts(&job.unit, &staging_out) {
         Ok(artifacts) if !artifacts.is_empty() => artifacts,
         Ok(_) => {
             let _ = fs::remove_dir_all(&staging);
-            return Err(TaskError::new("output_error", "rustc produced no outputs"));
+            return Err(TaskError::new("artifact_error", "rustc produced no outputs"));
         }
         Err(error) => {
             let _ = fs::remove_dir_all(&staging);
-            return Err(TaskError::new("output_error", error.to_string()));
+            return Err(TaskError::new("artifact_error", error.to_string()));
         }
     };
 
     if let Err(error) = cache.materialize_artifacts(&job.unit, &artifacts, &task.out_dir) {
         let _ = fs::remove_dir_all(&staging);
-        return Err(TaskError::new("output_error", error.to_string()));
+        return Err(TaskError::new("artifact_error", error.to_string()));
     }
 
     let _ = cache.store_unit(job.unit, artifacts.clone());

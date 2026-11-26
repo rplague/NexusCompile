@@ -298,7 +298,7 @@ impl TaskJob {
         if std::env::var_os("NEXUSCOMPILE_SCAN_LOG").is_some() {
             LogStruct::new(
                 LogLevel::Debug,
-                "清单",
+                "计划",
                 format!(
                     "digest={} manifest={}",
                     hex_hash(&digest),

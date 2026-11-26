@@ -496,15 +496,15 @@ fn run_task_blocking(
     let digest_prefix = &hex_hash(&unit.0)[..8];
     LogStruct::new(
         LogLevel::Debug,
-        "远端任务开始",
-        format!("action={digest_prefix}"),
+        "远端作业开始",
+        format!("unit={digest_prefix}"),
     )
     .emit();
     let fail = |provider: &Arc<Provider>, code, message: String, stdout, stderr| {
         LogStruct::new(
             LogLevel::Warning,
-            "远端任务失败",
-            format!("action={digest_prefix}: {message}"),
+            "远端作业失败",
+            format!("unit={digest_prefix}: {message}"),
         )
         .emit();
         provider.fail_task_with_logs(unit, code, message, stdout, stderr);
@@ -544,8 +544,8 @@ fn run_task_blocking(
 
     LogStruct::new(
         LogLevel::Debug,
-        "远端任务完成",
-        format!("action={digest_prefix}"),
+        "远端作业完成",
+        format!("unit={digest_prefix}"),
     )
     .emit();
     provider.complete_task(unit, result.artifacts);

@@ -440,7 +440,7 @@ async fn read_loop<D: Dispatch>(
                 if let Err(error) = result {
                     LogStruct::new(
                         LogLevel::Warning,
-                        "请求任务异常",
+                        "请求异常",
                         error.to_string(),
                     )
                     .emit();

@@ -209,7 +209,7 @@ pub fn log_compile_failure(
         LogLevel::Error,
         "编译失败",
         format!(
-            "source={source} task={task} crate={crate_name} exit={exit_code} duration_ms={duration_ms} rustc={rustc} cwd={cwd} out_dir={out_dir} stdout_bytes={} stderr_bytes={}",
+            "source={source} unit={task} crate={crate_name} exit={exit_code} duration_ms={duration_ms} rustc={rustc} cwd={cwd} out_dir={out_dir} stdout_bytes={} stderr_bytes={}",
             stdout.len(),
             stderr.len()
         ),
@@ -242,7 +242,7 @@ fn log_rustc_version(source: &str, task: &str, rustc: &str) {
         LogStruct::new(
             LogLevel::Error,
             "编译工具链",
-            format!("source={source} task={task} rustc={rustc} {line}"),
+            format!("source={source} unit={task} rustc={rustc} {line}"),
         )
         .emit();
     }
@@ -265,7 +265,7 @@ fn log_env(source: &str, task: &str, env: &HashMap<String, String>) {
             LogStruct::new(
                 LogLevel::Error,
                 "编译环境",
-                format!("source={source} task={task} {key}={value}"),
+                format!("source={source} unit={task} {key}={value}"),
             )
             .emit();
         }
@@ -277,7 +277,7 @@ fn log_args(source: &str, task: &str, args: &[String]) {
         LogStruct::new(
             LogLevel::Error,
             "编译参数",
-            format!("source={source} task={task} index={index} arg={arg}"),
+            format!("source={source} unit={task} index={index} arg={arg}"),
         )
         .emit();
     }
@@ -303,9 +303,9 @@ fn log_bundle(
         .unwrap_or_else(|| "not_available".to_string());
     LogStruct::new(
         LogLevel::Error,
-        "编译包",
+        "计划",
         format!(
-            "source={source} task={task} manifest_digest={manifest_digest} plan_hash={plan_hash} plan_size={} bundle_files={} manifest_inputs={manifest_inputs}",
+            "source={source} unit={task} manifest_digest={manifest_digest} plan_hash={plan_hash} plan_size={} inline_files={} manifest_inputs={manifest_inputs}",
             plan_size
                 .map(|value| value.to_string())
                 .unwrap_or_else(|| "not_available".to_string()),
@@ -340,7 +340,7 @@ fn log_externs(source: &str, task: &str, args: &[String], manifest: Option<&Acti
             LogLevel::Error,
             "编译外部依赖",
             format!(
-                "source={source} task={task} extern={name} path={path} size={size} sha256={sha256} expected={expected} matches={}",
+                "source={source} unit={task} extern={name} path={path} size={size} sha256={sha256} expected={expected} matches={}",
                 expected == sha256
             ),
         )
@@ -361,7 +361,7 @@ fn log_search_paths(source: &str, task: &str, args: &[String]) {
             LogLevel::Error,
             "编译搜索路径",
             format!(
-                "source={source} task={task} kind={kind} path={path} exists={exists} is_dir={is_dir} readable={readable}"
+                "source={source} unit={task} kind={kind} path={path} exists={exists} is_dir={is_dir} readable={readable}"
             ),
         )
         .emit();
@@ -372,8 +372,8 @@ fn log_search_paths(source: &str, task: &str, args: &[String]) {
 pub fn log_task_error(source: &str, task: &str, code: &str, message: &str) {
     LogStruct::new(
         LogLevel::Error,
-        "任务失败",
-        format!("source={source} task={task} code={code} message={message}"),
+        "unit 失败",
+        format!("source={source} unit={task} code={code} message={message}"),
     )
     .emit();
 }
@@ -388,7 +388,7 @@ fn log_compile_stream(source: &str, task: &str, stream: &str, bytes: &[u8]) {
         LogStruct::new(
             LogLevel::Error,
             "编译输出",
-            format!("source={source} task={task} stream={stream} {line}"),
+            format!("source={source} unit={task} stream={stream} {line}"),
         )
         .emit();
     }

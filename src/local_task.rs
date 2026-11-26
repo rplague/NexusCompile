@@ -81,7 +81,7 @@ pub async fn run(
                     if let Err(error) =
                         handle_stream(stream, coordinator, task_queue, cache, workspace, handle)
                     {
-                        LogStruct::new(LogLevel::Warning, "本地任务请求失败", error.to_string())
+                        LogStruct::new(LogLevel::Warning, "本地请求失败", error.to_string())
                             .emit();
                     }
                 });
@@ -89,7 +89,7 @@ pub async fn run(
             Err(error) => {
                 LogStruct::new(
                     LogLevel::Warning,
-                    "本地任务 socket 接受失败",
+                    "本地 socket 接受失败",
                     error.to_string(),
                 )
                 .emit();
@@ -249,7 +249,7 @@ fn handle_stream(
                 }
                 let response = process_task(&task_queue, &handle, &current);
                 if let LocalTaskResponseBody::Error { code, message } = &response.body {
-                    log_task_error("local-task", &hex_hash(&current.unit.0), code, message);
+                    log_task_error("local", &hex_hash(&current.unit.0), code, message);
                 }
                 local_task_protocol::write_message(&mut stream, &response)?;
                 if matches!(response.body, LocalTaskResponseBody::Done { .. }) {
@@ -300,7 +300,7 @@ fn handle_stream(
                     Err(error) => {
                         local_task_protocol::write_message(
                             &mut stream,
-                            &LocalTaskResponse::error("output_error", error.to_string()),
+                            &LocalTaskResponse::error("artifact_error", error.to_string()),
                         )?;
                         return Ok(());
                     }

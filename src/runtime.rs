@@ -197,7 +197,7 @@ pub async fn start(options: RuntimeOptions) -> Result<RuntimeHandle, RuntimeErro
     let cache = open_cache(&config);
     let workspace = Arc::new(Workspace::new(cache.root().to_path_buf()));
     if let Err(error) = workspace.cleanup_staging() {
-        LogStruct::new(LogLevel::Warning, "清理 staging 失败", error.to_string()).emit();
+        LogStruct::new(LogLevel::Warning, "清理暂存目录失败", error.to_string()).emit();
     }
     let control = new_control();
     let task_queue = Arc::new(TaskQueue::new());
@@ -393,7 +393,7 @@ async fn run_server(
             }
             Some(result) = connections.join_next(), if !connections.is_empty() => {
                 if let Err(error) = result {
-                    LogStruct::new(LogLevel::Warning, "连接任务异常", error.to_string()).emit();
+                    LogStruct::new(LogLevel::Warning, "连接异常", error.to_string()).emit();
                 }
             }
             _ = shutdown_rx.changed() => break Ok(()),
@@ -427,7 +427,7 @@ fn bind_task_service(
         Ok(listener) => {
             LogStruct::new(
                 LogLevel::Important,
-                "本地任务 socket",
+                "本地 socket",
                 socket.display().to_string(),
             )
             .emit();
@@ -443,7 +443,7 @@ fn bind_task_service(
         Err(error) => {
             LogStruct::new(
                 LogLevel::Warning,
-                "本地任务 socket 失败",
+                "本地 socket 失败",
                 format!("{}: {error}", socket.display()),
             )
             .emit();
@@ -485,7 +485,7 @@ fn open_cache(config: &ServiceConfig) -> Arc<UnitCache> {
         Ok(cache) => {
             LogStruct::new(
                 LogLevel::Important,
-                "结果缓存",
+                "缓存",
                 format!(
                     "{}，{} MB",
                     cache_dir.display(),
@@ -498,7 +498,7 @@ fn open_cache(config: &ServiceConfig) -> Arc<UnitCache> {
         Err(error) => {
             LogStruct::new(
                 LogLevel::Warning,
-                "结果缓存不可用",
+                "缓存不可用",
                 format!("{}: {error}", cache_dir.display()),
             )
             .emit();
