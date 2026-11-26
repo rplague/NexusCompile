@@ -20,6 +20,7 @@ use std::fmt;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
+use syn::ext::IdentExt;
 use syn::parse::Parser as _;
 use syn::spanned::Spanned;
 use syn::visit::Visit;
@@ -439,7 +440,9 @@ impl<'a> Walker<'a> {
         state: &ModState,
     ) -> Result<(), UnitError> {
         let path_attr = path_attr(&item_mod.attrs)?;
-        let name = item_mod.ident.to_string();
+        // rustc derives module paths from `Ident::name`, which never carries
+        // the `r#` prefix that `Display` adds for raw identifiers.
+        let name = item_mod.ident.unraw().to_string();
 
         if let Some((_, items)) = &item_mod.content {
             let next = match path_attr {
@@ -1057,6 +1060,22 @@ macro_rules! helper { () => {}; }
         let dir = TempDir::new("diff-plain");
         dir.write("src/lib.rs", "mod plain;\npub fn demo() {}\n");
         dir.write("src/plain.rs", "pub fn plain() {}\n");
+        assert_same(&dir.path, &dir.path.join("src/lib.rs"), &[]);
+    }
+
+    #[test]
+    fn depinfo_raw_ident_module() {
+        let dir = TempDir::new("diff-raw");
+        dir.write("src/lib.rs", "pub(crate) mod r#box;\n");
+        dir.write("src/box.rs", "pub fn inside() {}\n");
+        assert_same(&dir.path, &dir.path.join("src/lib.rs"), &[]);
+    }
+
+    #[test]
+    fn inline_raw_ident_directory() {
+        let dir = TempDir::new("diff-raw-inline");
+        dir.write("src/lib.rs", "mod r#box {\n    mod y;\n}\n");
+        dir.write("src/box/y.rs", "pub fn y() {}\n");
         assert_same(&dir.path, &dir.path.join("src/lib.rs"), &[]);
     }
 
