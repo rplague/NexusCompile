@@ -996,6 +996,12 @@ mod tests {
         HashMap::new()
     }
 
+    /// Real cargo always sets `TARGET`; without it `#[cfg(windows)]` and
+    /// friends are undecidable.
+    fn linux_env() -> HashMap<String, String> {
+        HashMap::from([("TARGET".to_string(), "x86_64-unknown-linux-gnu".to_string())])
+    }
+
     fn args_for(input: PathBuf) -> RustcArgs {
         RustcArgs {
             input,
@@ -1124,7 +1130,7 @@ mod windows_only;
         dir.write("src/inline/child.rs", "pub fn inline_child() {}\n");
 
         let args = args_for(root);
-        let (files, unresolved) = walk_unit(&args, &dir.layout(), &empty_env()).unwrap();
+        let (files, unresolved) = walk_unit(&args, &dir.layout(), &linux_env()).unwrap();
         let logical: Vec<&str> = files.iter().map(|file| file.logical.as_str()).collect();
 
         assert_eq!(
@@ -1230,7 +1236,7 @@ macro_rules! helper { () => {}; }
             .arg("--edition")
             .arg("2021")
             .arg("--emit=dep-info")
-            .arg("-o")
+            .arg("--out-dir")
             .arg(&out)
             .arg(src);
         for cfg in cfgs {
@@ -1372,8 +1378,8 @@ macro_rules! helper { () => {}; }
     fn depinfo_path_attribute() {
         let dir = TempDir::new("diff-path-attr");
         dir.write("src/lib.rs", "#[path = \"alt/x.rs\"]\nmod x;\n");
-        dir.write("alt/x.rs", "mod y;\n");
-        dir.write("alt/y.rs", "pub fn y() {}\n");
+        dir.write("src/alt/x.rs", "mod y;\n");
+        dir.write("src/alt/y.rs", "pub fn y() {}\n");
         assert_same(&dir.path, &dir.path.join("src/lib.rs"), &[]);
     }
 
