@@ -15,13 +15,14 @@
 //! The unit's file closure is derived statically: nothing here executes rustc
 //! or reads dep-info.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
 use syn::ext::IdentExt;
 use syn::parse::Parser as _;
+use syn::punctuated::Punctuated;
 use syn::spanned::Spanned;
 use syn::visit::Visit;
 
@@ -48,6 +49,9 @@ pub struct RustcArgs {
     pub emit: Vec<String>,
     pub externs: Vec<ExternArg>,
     pub link_paths: Vec<LinkPath>,
+    /// Raw `--cfg` payloads, plus synthetic entries for `--test` and
+    /// `-C debug-assertions=on`, mirroring what rustc has set when it expands.
+    pub cfgs: Vec<String>,
 }
 
 /// One file that belongs to the unit, with its bundle-relative logical path.
@@ -76,6 +80,13 @@ pub enum UnitError {
         first: PathBuf,
         second: PathBuf,
     },
+    /// Mirrors rustc's E0583: a module that is not removed by `#[cfg]` has no
+    /// source file at either candidate path.
+    ModuleFileNotFound {
+        module: String,
+        first: PathBuf,
+        second: PathBuf,
+    },
     Circular(Vec<PathBuf>),
     Io(String),
     Parse(String),
@@ -92,6 +103,16 @@ impl fmt::Display for UnitError {
             } => write!(
                 f,
                 "module `{module}` has two candidates: {} and {}",
+                first.display(),
+                second.display()
+            ),
+            Self::ModuleFileNotFound {
+                module,
+                first,
+                second,
+            } => write!(
+                f,
+                "file not found for module `{module}`: expected {} or {}",
                 first.display(),
                 second.display()
             ),
@@ -129,6 +150,7 @@ pub fn parse_args(argv: &[String], cwd: &Path) -> Result<RustcArgs, UnitError> {
     let mut emit = Vec::new();
     let mut externs = Vec::new();
     let mut link_paths = Vec::new();
+    let mut cfgs: Vec<String> = Vec::new();
     let mut free: Vec<&String> = Vec::new();
 
     let mut index = 0;
@@ -187,6 +209,45 @@ pub fn parse_args(argv: &[String], cwd: &Path) -> Result<RustcArgs, UnitError> {
             index += 1;
             continue;
         }
+        if let Some(value) = arg.strip_prefix("--cfg=") {
+            cfgs.push(value.to_string());
+            index += 1;
+            continue;
+        }
+        if arg == "--cfg" {
+            let value = argv
+                .get(index + 1)
+                .ok_or_else(|| UnitError::Arg("--cfg requires a value".into()))?;
+            cfgs.push(value.clone());
+            index += 2;
+            continue;
+        }
+        if arg == "--test" {
+            cfgs.push("test".into());
+            index += 1;
+            continue;
+        }
+        if let Some(value) = arg.strip_prefix("-C") {
+            let value = if value.is_empty() {
+                match argv.get(index + 1) {
+                    Some(next) => next.clone(),
+                    None => {
+                        index += 1;
+                        continue;
+                    }
+                }
+            } else {
+                value.to_string()
+            };
+            if matches!(
+                value.as_str(),
+                "debug-assertions=on" | "debug-assertions=yes" | "debug-assertions=true"
+            ) {
+                cfgs.push("debug_assertions".into());
+            }
+            index += if arg == "-C" { 2 } else { 1 };
+            continue;
+        }
 
         if !arg.starts_with('-') {
             free.push(arg);
@@ -207,6 +268,7 @@ pub fn parse_args(argv: &[String], cwd: &Path) -> Result<RustcArgs, UnitError> {
         emit,
         externs,
         link_paths,
+        cfgs,
     })
 }
 
@@ -217,7 +279,11 @@ pub fn walk_unit(
     env: &HashMap<String, String>,
 ) -> Result<(Vec<SpecFile>, Vec<Unresolved>), UnitError> {
     let root = normalize(&args.input);
-    let mut walker = Walker::new(layout, env);
+    let cfgs = CfgSet::from_values(
+        &args.cfgs,
+        env.get("TARGET").map(String::as_str).unwrap_or_default(),
+    );
+    let mut walker = Walker::new(layout, env, cfgs);
     let state = ModState {
         dir_path: root
             .parent()
@@ -306,6 +372,180 @@ pub fn normalize(path: &Path) -> PathBuf {
     result
 }
 
+/// Three-valued result of a `#[cfg]` predicate.
+///
+/// `Unknown` covers predicates rustc derives from the target or from `-C`
+/// flags (they never appear in the `--cfg` list) and anything this walker does
+/// not model.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Truth {
+    True,
+    False,
+    Unknown,
+}
+
+fn and(left: Truth, right: Truth) -> Truth {
+    match (left, right) {
+        (Truth::False, _) | (_, Truth::False) => Truth::False,
+        (Truth::True, Truth::True) => Truth::True,
+        _ => Truth::Unknown,
+    }
+}
+
+fn or(left: Truth, right: Truth) -> Truth {
+    match (left, right) {
+        (Truth::True, _) | (_, Truth::True) => Truth::True,
+        (Truth::False, Truth::False) => Truth::False,
+        _ => Truth::Unknown,
+    }
+}
+
+fn negate(value: Truth) -> Truth {
+    match value {
+        Truth::True => Truth::False,
+        Truth::False => Truth::True,
+        Truth::Unknown => Truth::Unknown,
+    }
+}
+
+/// The `cfg` set rustc has when it expands a unit, reconstructed from argv.
+#[derive(Debug, Default)]
+struct CfgSet {
+    flags: HashSet<String>,
+    features: HashSet<String>,
+    target: String,
+}
+
+/// Predicates rustc derives from the target, never from `--cfg`.
+const TARGET_PREDICATES: [&str; 9] = [
+    "target_arch",
+    "target_os",
+    "target_family",
+    "target_env",
+    "target_vendor",
+    "target_pointer_width",
+    "target_endian",
+    "target_feature",
+    "panic",
+];
+
+impl CfgSet {
+    fn from_values(values: &[String], target: &str) -> Self {
+        let mut set = Self {
+            target: target.to_string(),
+            ..Self::default()
+        };
+        for value in values {
+            match value.split_once('=') {
+                Some((key, raw)) if key.trim() == "feature" => {
+                    set.features
+                        .insert(raw.trim().trim_matches('"').to_string());
+                }
+                // `key = "value"` for anything but `feature` is not modelled.
+                Some(_) => {}
+                None => {
+                    set.flags.insert(value.trim().to_string());
+                }
+            }
+        }
+        set
+    }
+
+    /// AND of every `#[cfg]` attribute; `cfg_attr` is undecidable.
+    fn truth(&self, attrs: &[syn::Attribute]) -> Truth {
+        let mut result = Truth::True;
+        for attr in attrs {
+            if attr.path().is_ident("cfg") {
+                result = and(result, self.eval_attr(attr));
+            } else if attr.path().is_ident("cfg_attr") {
+                result = and(result, Truth::Unknown);
+            }
+        }
+        result
+    }
+
+    fn eval_attr(&self, attr: &syn::Attribute) -> Truth {
+        let Ok(args) = attr
+            .parse_args_with(Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated)
+        else {
+            return Truth::Unknown;
+        };
+        args.iter()
+            .fold(Truth::True, |acc, meta| and(acc, self.eval_meta(meta)))
+    }
+
+    fn eval_meta(&self, meta: &syn::Meta) -> Truth {
+        match meta {
+            syn::Meta::Path(path) => {
+                let Some(ident) = path.get_ident() else {
+                    return Truth::Unknown;
+                };
+                let name = ident.unraw().to_string();
+                if name == "unix" || name == "windows" {
+                    if self.target.is_empty() {
+                        return Truth::Unknown;
+                    }
+                    let is_windows = self.target.contains("windows");
+                    return if (name == "windows") == is_windows {
+                        Truth::True
+                    } else {
+                        Truth::False
+                    };
+                }
+                if self.flags.contains(&name) {
+                    return Truth::True;
+                }
+                if TARGET_PREDICATES.contains(&name.as_str()) {
+                    return Truth::Unknown;
+                }
+                Truth::False
+            }
+            syn::Meta::NameValue(entry) => {
+                let Some(ident) = entry.path.get_ident() else {
+                    return Truth::Unknown;
+                };
+                if ident.unraw() == "feature"
+                    && let syn::Expr::Lit(syn::ExprLit {
+                        lit: syn::Lit::Str(value),
+                        ..
+                    }) = &entry.value
+                {
+                    return if self.features.contains(&value.value()) {
+                        Truth::True
+                    } else {
+                        Truth::False
+                    };
+                }
+                Truth::Unknown
+            }
+            syn::Meta::List(list) => {
+                let Some(ident) = list.path.get_ident() else {
+                    return Truth::Unknown;
+                };
+                let name = ident.unraw().to_string();
+                let Ok(items) =
+                    list.parse_args_with(Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated)
+                else {
+                    return Truth::Unknown;
+                };
+                match name.as_str() {
+                    "all" => items
+                        .iter()
+                        .fold(Truth::True, |acc, item| and(acc, self.eval_meta(item))),
+                    "any" => items
+                        .iter()
+                        .fold(Truth::False, |acc, item| or(acc, self.eval_meta(item))),
+                    "not" => match items.first() {
+                        Some(item) => negate(self.eval_meta(item)),
+                        None => Truth::Unknown,
+                    },
+                    _ => Truth::Unknown,
+                }
+            }
+        }
+    }
+}
+
 /// Module lookup state: where submodules are searched from.
 struct ModState {
     dir_path: PathBuf,
@@ -316,16 +556,18 @@ struct ModState {
 struct Walker<'a> {
     layout: &'a UnitLayout<'a>,
     env: &'a HashMap<String, String>,
+    cfgs: CfgSet,
     files: BTreeMap<String, PathBuf>,
     unresolved: Vec<Unresolved>,
     stack: Vec<PathBuf>,
 }
 
 impl<'a> Walker<'a> {
-    fn new(layout: &'a UnitLayout<'a>, env: &'a HashMap<String, String>) -> Self {
+    fn new(layout: &'a UnitLayout<'a>, env: &'a HashMap<String, String>, cfgs: CfgSet) -> Self {
         Self {
             layout,
             env,
+            cfgs,
             files: BTreeMap::new(),
             unresolved: Vec::new(),
             stack: Vec::new(),
@@ -444,6 +686,12 @@ impl<'a> Walker<'a> {
         // the `r#` prefix that `Display` adds for raw identifiers.
         let name = item_mod.ident.unraw().to_string();
 
+        // `cfg` is evaluated before module lookup: a disabled declaration is
+        // removed together with its inline items and its file is never read.
+        if self.cfgs.truth(&item_mod.attrs) == Truth::False {
+            return Ok(());
+        }
+
         if let Some((_, items)) = &item_mod.content {
             let next = match path_attr {
                 Some(path) => ModState {
@@ -522,9 +770,15 @@ impl<'a> Walker<'a> {
                             },
                         )
                     }
-                    // The declaration may be disabled by `#[cfg]`; rustc only
-                    // reports a missing file when the module is actually built.
-                    (false, false) => return Ok(()),
+                    // rustc only reaches this point for a declaration that
+                    // `#[cfg]` did not remove, where a missing file is E0583.
+                    (false, false) => {
+                        return Err(UnitError::ModuleFileNotFound {
+                            module: name,
+                            first,
+                            second,
+                        });
+                    }
                 }
             }
         };
@@ -749,6 +1003,7 @@ mod tests {
             emit: vec!["dep-info".into(), "metadata".into(), "link".into()],
             externs: Vec::new(),
             link_paths: Vec::new(),
+            cfgs: Vec::new(),
         }
     }
 
@@ -1010,8 +1265,6 @@ macro_rules! helper { () => {}; }
 
     /// Files our walker derives, in the same `root`-relative form.
     fn walk_inputs(root: &Path, src: &Path, cfgs: &[&str]) -> BTreeSet<String> {
-        // `cfgs` is consumed by the walker from Phase 3 onwards.
-        let _ = cfgs;
         let layout = UnitLayout {
             cwd: root,
             manifest_dir: root,
@@ -1019,6 +1272,7 @@ macro_rules! helper { () => {}; }
         };
         let mut args = args_for(src.to_path_buf());
         args.emit.clear();
+        args.cfgs = cfgs.iter().map(|cfg| cfg.to_string()).collect();
         let (files, _unresolved) = walk_unit(&args, &layout, &empty_env()).expect("walk_unit");
         files
             .iter()
@@ -1048,7 +1302,9 @@ macro_rules! helper { () => {}; }
             manifest_dir: root,
             out_dir: None,
         };
-        let walked = walk_unit(&args_for(src.to_path_buf()), &layout, &empty_env());
+        let mut args = args_for(src.to_path_buf());
+        args.cfgs = cfgs.iter().map(|cfg| cfg.to_string()).collect();
+        let walked = walk_unit(&args, &layout, &empty_env());
         assert!(
             walked.is_err(),
             "unitspec accepted a construct rustc rejects"
@@ -1084,6 +1340,32 @@ macro_rules! helper { () => {}; }
         let dir = TempDir::new("diff-cfg-any");
         dir.write("src/lib.rs", "#[cfg(any())]\nmod gone;\n");
         assert_same(&dir.path, &dir.path.join("src/lib.rs"), &[]);
+    }
+
+    #[test]
+    fn depinfo_cfg_feature_enabled() {
+        let dir = TempDir::new("diff-cfg-on");
+        dir.write("src/lib.rs", "#[cfg(feature = \"x\")]\nmod a;\n");
+        dir.write("src/a.rs", "pub fn a() {}\n");
+        assert_same(
+            &dir.path,
+            &dir.path.join("src/lib.rs"),
+            &["feature=\"x\""],
+        );
+    }
+
+    #[test]
+    fn depinfo_cfg_feature_disabled_skips_file() {
+        let dir = TempDir::new("diff-cfg-off");
+        dir.write("src/lib.rs", "#[cfg(feature = \"x\")]\nmod a;\n");
+        assert_same(&dir.path, &dir.path.join("src/lib.rs"), &[]);
+    }
+
+    #[test]
+    fn missing_module_is_rejected() {
+        let dir = TempDir::new("diff-missing");
+        dir.write("src/lib.rs", "mod missing;\n");
+        assert_both_reject(&dir.path, &dir.path.join("src/lib.rs"), &[]);
     }
 
     #[test]
