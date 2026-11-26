@@ -17,7 +17,7 @@ mod local_remote {
     use std::path::{Path, PathBuf};
 
     use crate::compile::TaskSource;
-    use crate::compile::bundle::{TaskJob, build_bundle, decode_bundle};
+    use crate::compile::bundle::{TaskJob, build_plan, encode_plan};
     use crate::compile::cache::ResultCache;
     use crate::compile::executor;
     use crate::compile::hash::{hash_bytes, hash_file};
@@ -68,7 +68,8 @@ mod local_remote {
         ]);
         let manifest = collect_manifest(&project, Path::new("rustc"), &args, &env).unwrap();
         let task_id = manifest.digest().unwrap();
-        let bundle = build_bundle(&project, &args, &env, &manifest).unwrap();
+        let plan = build_plan(&project, &args, &env, &manifest).unwrap();
+        let bundle = encode_plan(&plan).unwrap();
         let bundle_path = root.join("bundle");
         fs::write(&bundle_path, &bundle).unwrap();
         let bundle_hash = hash_bytes(&bundle);
@@ -96,7 +97,7 @@ mod local_remote {
             executor::execute_job(&job, "rustc", &cache, &workspace, TaskSource::Local).unwrap();
         assert_eq!(first.exit_code, 0);
         assert!(!first.cache_hit);
-        assert!(job.prepare().unwrap().prepared.out_dir.join("libdemo.rlib").is_file());
+        assert!(job.prepare(cache.cas()).unwrap().prepared.out_dir.join("libdemo.rlib").is_file());
         assert!(cache.lookup(&job.task_id).is_some());
     }
 
@@ -189,14 +190,27 @@ mod local_remote {
         ]);
         let manifest = collect_manifest(&project, Path::new("rustc"), &args, &env).unwrap();
         let task_id = manifest.digest().unwrap();
-        let bundle = build_bundle(&project, &args, &env, &manifest).unwrap();
-        let decoded = decode_bundle(&bundle).unwrap();
+        let plan = build_plan(&project, &args, &env, &manifest).unwrap();
         assert!(
-            !decoded.files.iter().any(|file| file.path.contains("libnoise")),
-            "an artifact outside the closure must not be bundled"
+            !plan.deps.iter().any(|dep| dep.path.contains("libnoise")),
+            "an artifact outside the closure must not be referenced"
         );
-        assert!(decoded.files.iter().any(|file| file.path.contains("libleaf")));
+        assert!(plan.deps.iter().any(|dep| dep.path.contains("libleaf")));
+        assert!(
+            plan.inline
+                .iter()
+                .any(|file| file.path.ends_with("src/lib.rs"))
+        );
 
+        let cache = ResultCache::open(&root.join("cache"), 32 * 1024 * 1024).unwrap();
+        for entry in fs::read_dir(&deps).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_file() {
+                cache.cas().put_file(&path).unwrap();
+            }
+        }
+
+        let bundle = encode_plan(&plan).unwrap();
         let bundle_path = root.join("bundle");
         fs::write(&bundle_path, &bundle).unwrap();
         let bundle_hash = hash_bytes(&bundle);
@@ -212,12 +226,11 @@ mod local_remote {
         )
         .unwrap();
 
-        let cache = ResultCache::open(&root.join("cache"), 32 * 1024 * 1024).unwrap();
         let workspace = Workspace::new(&root.join("cache"));
         let result =
             executor::execute_job(&job, "rustc", &cache, &workspace, TaskSource::Local).unwrap();
         assert_eq!(result.exit_code, 0);
-        assert!(job.prepare().unwrap().prepared.out_dir.join("libdemo.rlib").is_file());
+        assert!(job.prepare(cache.cas()).unwrap().prepared.out_dir.join("libdemo.rlib").is_file());
     }
 
     #[tokio::test]
@@ -387,7 +400,7 @@ mod local_remote {
         let workspace = Arc::new(Workspace::new(&cache_dir));
 
         let digest = job.task_id;
-        let out_dir = job.prepare().unwrap().prepared.out_dir.clone();
+        let out_dir = job.prepare(cache.cas()).unwrap().prepared.out_dir.clone();
         let payload = b"remote rlib bytes";
         let blob = cache.cas().put_bytes(payload).unwrap();
         let output = OutputRef {

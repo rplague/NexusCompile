@@ -48,7 +48,7 @@ fn default_target_reevaluate_secs() -> u64 {
 }
 
 fn default_result_cache_mb() -> u64 {
-    512
+    2048
 }
 
 fn default_rustc() -> String {
@@ -374,7 +374,7 @@ mod tests {
         assert_eq!(config.subscription.update_interval_secs, 30);
         assert_eq!(config.subscription.ttl_secs, 60);
         assert_eq!(config.subscription.target_reevaluate_secs, 5);
-        assert_eq!(config.cache.result_cache_mb, 512);
+        assert_eq!(config.cache.result_cache_mb, 2048);
         assert!(config.cache.dir.is_empty());
 
         let root = TempDir::new("config");

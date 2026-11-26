@@ -25,7 +25,7 @@ pub fn execute_job(
     source: TaskSource,
 ) -> Result<TaskResult, TaskError> {
     let digest_prefix = &hex_hash(&job.task_id)[..8];
-    let prepared_job = job.prepare()?;
+    let prepared_job = job.prepare(cache.cas())?;
     let task = &prepared_job.prepared;
 
     let staging = workspace

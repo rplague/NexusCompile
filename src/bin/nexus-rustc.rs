@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use nexuscompile::compile::bundle::build_bundle;
+use nexuscompile::compile::bundle::{build_plan, encode_plan};
 use nexuscompile::compile::hash::hash_bytes;
 use nexuscompile::compile::manifest::collect_manifest;
 use nexuscompile::compile::{ReviewError, review_invocation};
@@ -167,17 +167,18 @@ fn try_remote(invocation: &Invocation) -> Result<CompileOutcome, WrapperError> {
             Ok(CompileOutcome::success())
         }
         LocalTaskResponseBody::Miss => {
-            let bundle = build_bundle(&cwd, &invocation.args, &invocation.env, &manifest)
+            let plan = build_plan(&cwd, &invocation.args, &invocation.env, &manifest)
                 .map_err(WrapperError::Bundle)?;
-            let bundle_hash = hash_bytes(&bundle);
+            let plan_bytes = encode_plan(&plan).map_err(WrapperError::Bundle)?;
+            let plan_hash = hash_bytes(&plan_bytes);
             client.start(
                 task_id,
-                bundle_hash,
-                bundle.len() as u64,
+                plan_hash,
+                plan_bytes.len() as u64,
                 manifest.toolchain_id.clone(),
                 manifest.target.clone(),
             )?;
-            client.upload_bundle(task_id, &bundle)?;
+            client.upload_plan(task_id, &plan_bytes)?;
 
             match client.ready(task_id)? {
                 LocalTaskResponseBody::Done { outputs } => {
@@ -312,7 +313,7 @@ impl<S: Read + Write> TaskSocketClient<S> {
         })
     }
 
-    fn upload_bundle(&mut self, task_id: Hash32, bundle: &[u8]) -> Result<(), WrapperError> {
+    fn upload_plan(&mut self, task_id: Hash32, bundle: &[u8]) -> Result<(), WrapperError> {
         let mut offset = 0;
         while offset < bundle.len() {
             let end = (offset + TASK_CHUNK_SIZE).min(bundle.len());
@@ -400,8 +401,7 @@ impl<S: Read + Write> TaskSocketClient<S> {
 struct OutputStager {
     out_dir: PathBuf,
     temp_dir: PathBuf,
-    files: Vec<(PathBuf, PathBuf)>,
-    task_id: Hash32,
+    files: Vec<(PathBuf, PathBuf, Hash32)>,
 }
 
 impl OutputStager {
@@ -417,7 +417,6 @@ impl OutputStager {
             out_dir: out_dir.to_path_buf(),
             temp_dir,
             files: Vec::new(),
-            task_id,
         })
     }
 
@@ -427,27 +426,27 @@ impl OutputStager {
         let staged = self.temp_dir.join(format!("{:04}", self.files.len()));
         fs::write(&staged, &data)?;
         fs::set_permissions(&staged, fs::Permissions::from_mode(output.mode))?;
-        self.files.push((staged, target));
+        self.files.push((staged, target, output.hash));
         Ok(())
     }
 
     fn commit(self) -> Result<(), WrapperError> {
-        for (staged, target) in &self.files {
+        for (staged, target, hash) in &self.files {
             if let Some(parent) = target.parent() {
                 fs::create_dir_all(parent)?;
             }
             fs::rename(staged, target)?;
-            write_identity(target, self.task_id)?;
+            write_marker(target, *hash)?;
         }
         Ok(())
     }
 }
 
-/// Record the producing task id next to a materialized artifact.
-fn write_identity(target: &Path, task_id: Hash32) -> Result<(), WrapperError> {
+/// Record the content hash of a materialized artifact next to it.
+fn write_marker(target: &Path, hash: Hash32) -> Result<(), WrapperError> {
     let sidecar = PathBuf::from(format!("{}.nexus", target.display()));
     let mut text = String::with_capacity(64);
-    for byte in task_id.0 {
+    for byte in hash.0 {
         text.push_str(&format!("{byte:02x}"));
     }
     fs::write(sidecar, text)?;
@@ -651,7 +650,7 @@ mod tests {
                 String::new(),
             )
             .unwrap();
-        client.upload_bundle(Hash32([4; 32]), b"abc").unwrap();
+        client.upload_plan(Hash32([4; 32]), b"abc").unwrap();
         server.join().unwrap();
     }
 
@@ -683,7 +682,7 @@ mod tests {
     }
 
     #[test]
-    fn committed_output_records_task_identity() {
+    fn committed_output_records_content_hash() {
         let dir = TempDir::new("wrapper-identity");
         let mut stager = OutputStager::new(&dir, Hash32([7; 32])).unwrap();
         let output = OutputRef {
@@ -696,7 +695,7 @@ mod tests {
         stager.commit().unwrap();
 
         let text = fs::read_to_string(dir.join("libdemo.rlib.nexus")).unwrap();
-        assert_eq!(text, "07".repeat(32));
+        assert_eq!(text, "01".repeat(32));
     }
 
     #[test]

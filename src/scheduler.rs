@@ -232,23 +232,24 @@ impl TaskScheduler {
             return;
         };
 
-        match self
-            .coordinator
-            .start_remote_local(job, task_id, lease_id, rustc)
-        {
-            Ok(handle) => {
-                jobs.spawn(async move {
+        let coordinator = self.coordinator.clone();
+        jobs.spawn(async move {
+            match coordinator
+                .start_remote_local(job, task_id, lease_id, rustc)
+                .await
+            {
+                Ok(handle) => {
                     let _ = handle.await;
-                });
+                }
+                Err(_) => {
+                    coordinator.fail_remote_queued(
+                        task_id,
+                        ErrorCode::Busy,
+                        "local capacity unavailable",
+                    );
+                }
             }
-            Err(_) => {
-                self.coordinator.fail_remote_queued(
-                    task_id,
-                    ErrorCode::Busy,
-                    "local capacity unavailable",
-                );
-            }
-        }
+        });
     }
 
     fn fail_queued_on_shutdown(&self, task: QueuedTask) {
