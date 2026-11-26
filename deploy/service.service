@@ -15,7 +15,7 @@ Environment=NEXUSCOMPILE_HOME=/var/lib/@PKG@
 Environment=NEXUSCOMPILE_CONFIG=/etc/@PKG@/config.toml
 Environment=NEXUSCOMPILE_LOG_PATH=/var/lib/@PKG@
 Environment=NEXUSCOMPILE_SOCKET=/run/@PKG@/nexus.sock
-Environment=NEXUSCOMPILE_TASK_SOCKET=/run/@PKG@/task.sock
+Environment=NEXUSCOMPILE_UNIT_SOCKET=/run/@PKG@/unit.sock
 Environment=RUSTUP_HOME=/var/lib/@PKG@/toolchains/rustup
 Environment=CARGO_HOME=/var/lib/@PKG@/toolchains/cargo
 

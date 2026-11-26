@@ -91,7 +91,7 @@ impl BackendClient {
         msg: Message,
     ) -> Result<T, BackendError> {
         let bytes = self.call(id, msg).await?;
-        protocol::decode_result(&bytes)
+        backend_protocol::decode_result(&bytes)
     }
 
     pub async fn list_services(&self) -> Result<Vec<String>, BackendError> {
@@ -273,13 +273,13 @@ impl BackendClient {
 
 async fn write_msg(writer: &Mutex<OwnedWriteHalf>, msg: &Message) -> Result<(), String> {
     let mut w = writer.lock().await;
-    protocol::write_frame(&mut *w, msg)
+    backend_protocol::write_frame(&mut *w, msg)
         .await
         .map_err(|e| e.to_string())
 }
 
 async fn handshake(read_half: &mut OwnedReadHalf, client: &BackendClient) -> Result<(), String> {
-    match protocol::read_frame(read_half).await {
+    match backend_protocol::read_frame(read_half).await {
         Ok(Message::Hello { version }) if version == PROTOCOL_VERSION => {
             client
                 .write(&Message::Hello {
@@ -361,7 +361,7 @@ async fn read_loop<D: Dispatch>(
     let mut requests = tokio::task::JoinSet::new();
     loop {
         tokio::select! {
-            frame = protocol::read_frame(&mut read_half) => {
+            frame = backend_protocol::read_frame(&mut read_half) => {
                 match frame {
                     Ok(Message::Request {
                         id,
@@ -514,7 +514,7 @@ mod tests {
         let (port, _srv) = spawn_server().await;
         let mut stream = connect(port).await;
         let (mut r, mut w) = stream.split();
-        protocol::write_frame(
+        backend_protocol::write_frame(
             &mut w,
             &Message::Hello {
                 version: PROTOCOL_VERSION,
@@ -522,7 +522,7 @@ mod tests {
         )
         .await
         .unwrap();
-        match protocol::read_frame(&mut r).await.unwrap() {
+        match backend_protocol::read_frame(&mut r).await.unwrap() {
             Message::Hello { version } => assert_eq!(version, PROTOCOL_VERSION),
             other => panic!("expected hello, got {}", other.kind()),
         }
@@ -530,11 +530,11 @@ mod tests {
         let (port, srv) = spawn_server().await;
         let mut stream = connect(port).await;
         let (mut r, mut w) = stream.split();
-        protocol::write_frame(&mut w, &Message::Hello { version: 999 })
+        backend_protocol::write_frame(&mut w, &Message::Hello { version: 999 })
             .await
             .unwrap();
         assert!(
-            protocol::read_frame(&mut r).await.is_err(),
+            backend_protocol::read_frame(&mut r).await.is_err(),
             "case: version mismatch"
         );
         srv.await.unwrap();
@@ -542,11 +542,11 @@ mod tests {
         let (port, srv) = spawn_server().await;
         let mut stream = connect(port).await;
         let (mut r, mut w) = stream.split();
-        protocol::write_frame(&mut w, &Message::ListServices { id: Uuid::new_v4() })
+        backend_protocol::write_frame(&mut w, &Message::ListServices { id: Uuid::new_v4() })
             .await
             .unwrap();
         assert!(
-            protocol::read_frame(&mut r).await.is_err(),
+            backend_protocol::read_frame(&mut r).await.is_err(),
             "case: non-hello first frame"
         );
         srv.await.unwrap();
@@ -558,7 +558,7 @@ mod tests {
         let mut stream = connect(port).await;
         let (mut r, mut w) = stream.split();
 
-        protocol::write_frame(
+        backend_protocol::write_frame(
             &mut w,
             &Message::Hello {
                 version: PROTOCOL_VERSION,
@@ -566,12 +566,12 @@ mod tests {
         )
         .await
         .unwrap();
-        protocol::read_frame(&mut r).await.unwrap();
+        backend_protocol::read_frame(&mut r).await.unwrap();
 
         // whoami is sent by the server right after handshake.
-        match protocol::read_frame(&mut r).await.unwrap() {
+        match backend_protocol::read_frame(&mut r).await.unwrap() {
             Message::Whoami { id } => {
-                protocol::write_frame(
+                backend_protocol::write_frame(
                     &mut w,
                     &Message::Reply {
                         id,
@@ -591,7 +591,7 @@ mod tests {
         }
 
         let id = Uuid::new_v4();
-        protocol::write_frame(
+        backend_protocol::write_frame(
             &mut w,
             &Message::Request {
                 id,
@@ -602,7 +602,7 @@ mod tests {
         .await
         .unwrap();
 
-        match protocol::read_frame(&mut r).await.unwrap() {
+        match backend_protocol::read_frame(&mut r).await.unwrap() {
             Message::Reply {
                 id: rid,
                 ok,
@@ -626,13 +626,13 @@ mod tests {
         let node = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
             let (mut r, mut w) = stream.into_split();
-            match protocol::read_frame(&mut r).await.unwrap() {
+            match backend_protocol::read_frame(&mut r).await.unwrap() {
                 Message::QueryPublicIp { id } => {
                     let body = enc(&PublicIpInfo {
                         ipv4: Some("1.2.3.4".into()),
                         ipv6: None,
                     });
-                    protocol::write_frame(
+                    backend_protocol::write_frame(
                         &mut w,
                         &Message::Reply {
                             id,

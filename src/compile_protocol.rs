@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 /// Application protocol version.
-pub const APP_PROTOCOL_VERSION: u16 = 3;
+pub const APP_PROTOCOL_VERSION: u16 = 4;
 
 /// A NexusNet peer identity.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -203,26 +203,26 @@ pub enum AppRequest {
         #[serde(with = "serde_bytes")]
         data: Vec<u8>,
     },
-    ArtifactGet {
+    ArtifactFetch {
         unit: UnitHash,
         path: String,
         offset: u64,
         len: u32,
     },
-    TaskReady {
+    UnitReady {
         unit: UnitHash,
         lease_id: LeaseId,
     },
-    Status {
+    UnitStatus {
         unit: UnitHash,
     },
     Cancel {
         unit: UnitHash,
     },
-    FetchUnit {
+    UnitFetch {
         unit: UnitHash,
     },
-    ResultAck {
+    Ack {
         lease_id: LeaseId,
     },
 }
@@ -240,7 +240,7 @@ pub enum AppResponse {
         capabilities: Vec<ToolchainCapability>,
     },
     Ack,
-    Cached {
+    Hit {
         unit: UnitHash,
         artifacts: Vec<ArtifactRef>,
         lease_id: LeaseId,
@@ -256,14 +256,14 @@ pub enum AppResponse {
         code: ErrorCode,
         message: String,
     },
-    Chunk {
+    ArtifactChunk {
         unit: UnitHash,
         path: String,
         offset: u64,
         #[serde(with = "serde_bytes")]
         data: Vec<u8>,
     },
-    TaskStatus {
+    UnitStatus {
         state: UnitState,
     },
     Error {
@@ -336,17 +336,17 @@ mod tests {
             offset: 0,
             data: vec![1, 2, 3],
         });
-        roundtrip_request(AppRequest::ArtifactGet {
+        roundtrip_request(AppRequest::ArtifactFetch {
             unit,
             path: "libdemo.rlib".into(),
             offset: 0,
             len: 3,
         });
-        roundtrip_request(AppRequest::TaskReady { unit, lease_id });
-        roundtrip_request(AppRequest::Status { unit });
+        roundtrip_request(AppRequest::UnitReady { unit, lease_id });
+        roundtrip_request(AppRequest::UnitStatus { unit });
         roundtrip_request(AppRequest::Cancel { unit });
-        roundtrip_request(AppRequest::FetchUnit { unit });
-        roundtrip_request(AppRequest::ResultAck { lease_id });
+        roundtrip_request(AppRequest::UnitFetch { unit });
+        roundtrip_request(AppRequest::Ack { lease_id });
 
         let provider = PeerId::new("12D3KooWprovider");
         roundtrip_response(AppResponse::Subscribed {
@@ -360,7 +360,7 @@ mod tests {
             }],
         });
         roundtrip_response(AppResponse::Ack);
-        roundtrip_response(AppResponse::Cached {
+        roundtrip_response(AppResponse::Hit {
             unit,
             artifacts: vec![ArtifactRef {
                 path: "libdemo.rlib".into(),
@@ -376,13 +376,13 @@ mod tests {
             code: ErrorCode::Rejected,
             message: "no".into(),
         });
-        roundtrip_response(AppResponse::Chunk {
+        roundtrip_response(AppResponse::ArtifactChunk {
             unit,
             path: "libdemo.rlib".into(),
             offset: 0,
             data: vec![1, 2, 3],
         });
-        roundtrip_response(AppResponse::TaskStatus {
+        roundtrip_response(AppResponse::UnitStatus {
             state: UnitState::Queued,
         });
         roundtrip_response(AppResponse::Error {

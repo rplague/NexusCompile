@@ -143,7 +143,7 @@ fn handle_stream(
                 };
                 unit_socket_protocol::write_message(&mut stream, &SocketResponse::new(body))?;
             }
-            SocketRequestBody::Start {
+            SocketRequestBody::PlanStart {
                 unit,
                 plan_hash,
                 plan_len,
@@ -183,7 +183,7 @@ fn handle_stream(
                     &SocketResponse::new(SocketResponseBody::Ack),
                 )?;
             }
-            SocketRequestBody::Chunk {
+            SocketRequestBody::PlanChunk {
                 unit,
                 offset,
                 data,
@@ -225,7 +225,7 @@ fn handle_stream(
                     &SocketResponse::new(SocketResponseBody::Ack),
                 )?;
             }
-            SocketRequestBody::Ready { unit } => {
+            SocketRequestBody::UnitReady { unit } => {
                 let Some(current) = session.take() else {
                     unit_socket_protocol::write_message(
                         &mut stream,
@@ -270,7 +270,7 @@ fn handle_stream(
                     return Ok(());
                 }
             }
-            SocketRequestBody::Artifact {
+            SocketRequestBody::ArtifactFetch {
                 unit,
                 path,
                 offset,
@@ -289,7 +289,7 @@ fn handle_stream(
                     Ok(data) => {
                         unit_socket_protocol::write_message(
                             &mut stream,
-                            &SocketResponse::new(SocketResponseBody::Chunk {
+                            &SocketResponse::new(SocketResponseBody::ArtifactChunk {
                                 unit,
                                 path,
                                 offset,
@@ -306,7 +306,7 @@ fn handle_stream(
                     }
                 }
             }
-            SocketRequestBody::UnitUpload {
+            SocketRequestBody::ArtifactPut {
                 unit,
                 path,
                 offset,

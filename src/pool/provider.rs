@@ -354,7 +354,7 @@ impl Provider {
 
     pub fn status(&self, unit: UnitHash) -> AppResponse {
         match self.read().units.get(&unit) {
-            Some(entry) => AppResponse::TaskStatus {
+            Some(entry) => AppResponse::UnitStatus {
                 state: entry.state.clone(),
             },
             None => AppResponse::error(ErrorCode::NotFound, "unknown unit"),
@@ -674,7 +674,7 @@ mod tests {
         assert_eq!(provider.unit_ready(id, lease), AppResponse::Ack);
         assert_eq!(
             provider.status(id),
-            AppResponse::TaskStatus {
+            AppResponse::UnitStatus {
                 state: UnitState::Running
             }
         );
@@ -692,7 +692,7 @@ mod tests {
         assert_eq!(provider.free_slots(), 1);
         assert_eq!(
             provider.status(id),
-            AppResponse::TaskStatus {
+            AppResponse::UnitStatus {
                 state: UnitState::Done {
                     artifacts: vec![output]
                 }
@@ -712,7 +712,7 @@ mod tests {
         assert_eq!(provider.cancel(cancelled), AppResponse::Ack);
         assert_eq!(
             provider.status(cancelled),
-            AppResponse::TaskStatus {
+            AppResponse::UnitStatus {
                 state: UnitState::Cancelled
             }
         );

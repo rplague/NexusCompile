@@ -33,14 +33,14 @@ use crate::workspace::Workspace;
 #[derive(Debug, Clone)]
 pub struct RuntimeOptions {
     pub config_path: PathBuf,
-    pub task_socket: PathBuf,
+    pub unit_socket: PathBuf,
 }
 
 impl Default for RuntimeOptions {
     fn default() -> Self {
         Self {
             config_path: paths::config_path(),
-            task_socket: paths::task_socket_path(),
+            unit_socket: paths::unit_socket_path(),
         }
     }
 }
@@ -234,7 +234,7 @@ pub async fn start(options: RuntimeOptions) -> Result<RuntimeHandle, RuntimeErro
         consumer,
         config,
         source,
-        task_socket: options.task_socket,
+        unit_socket: options.unit_socket,
     };
     let server_task = tokio::spawn(async move {
         let result = run_server(listener, services, shutdown_rx).await;
@@ -263,7 +263,7 @@ struct RuntimeServices {
     consumer: Arc<Consumer>,
     config: ServiceConfig,
     source: Box<dyn CapacitySource + Send>,
-    task_socket: PathBuf,
+    unit_socket: PathBuf,
 }
 
 struct ServerHandles {
@@ -271,7 +271,7 @@ struct ServerHandles {
     pool: Option<JoinHandle<()>>,
     scheduler: Option<JoinHandle<()>>,
     unit_service: Option<JoinHandle<()>>,
-    task_socket: PathBuf,
+    unit_socket: PathBuf,
 }
 
 impl ServerHandles {
@@ -296,11 +296,11 @@ impl ServerHandles {
         if let Some(task) = self.unit_service.take() {
             task.abort();
         }
-        let _ = std::fs::remove_file(&self.task_socket);
+        let _ = std::fs::remove_file(&self.unit_socket);
     }
 }
 
-impl Drop for ServerTasks {
+impl Drop for ServerHandles {
     fn drop(&mut self) {
         if let Some(task) = self.cache_sweeper.take() {
             task.abort();
@@ -314,7 +314,7 @@ impl Drop for ServerTasks {
         if let Some(task) = self.unit_service.take() {
             task.abort();
         }
-        let _ = std::fs::remove_file(&self.task_socket);
+        let _ = std::fs::remove_file(&self.unit_socket);
     }
 }
 
@@ -335,7 +335,7 @@ async fn run_server(
         consumer,
         config,
         source,
-        task_socket,
+        unit_socket,
     } = services;
     let cache_sweep_task = spawn_cache_sweeper(cache.clone());
     let pool_task = tokio::spawn(pool::run_pool(
@@ -348,7 +348,7 @@ async fn run_server(
     ));
     let scheduler_task = tokio::spawn(scheduler.run(shutdown_rx.clone()));
     let unit_service = bind_unit_socket(
-        &task_socket,
+        &unit_socket,
         coordinator,
         job_queue,
         cache.clone(),
@@ -360,7 +360,7 @@ async fn run_server(
         pool: Some(pool_task),
         scheduler: Some(scheduler_task),
         unit_service,
-        task_socket: task_socket.clone(),
+        unit_socket: unit_socket.clone(),
     };
     let mut connections = JoinSet::new();
     let result: Result<(), String> = loop {
@@ -431,7 +431,7 @@ fn bind_unit_socket(
                 socket.display().to_string(),
             )
             .emit();
-            Some(tokio::spawn(local_task::run(
+            Some(tokio::spawn(unit_socket::run(
                 listener,
                 coordinator,
                 job_queue,
@@ -542,10 +542,10 @@ mod tests {
         let config_path = dir.join("config.toml");
         config.save_to_file(&config_path).unwrap();
 
-        let socket = dir.join("task.sock");
+        let socket = dir.join("unit.sock");
         let handle = start(RuntimeOptions {
             config_path,
-            task_socket: socket.clone(),
+            unit_socket: socket.clone(),
         })
         .await
         .unwrap();
@@ -555,7 +555,7 @@ mod tests {
 
         handle.shutdown().await;
         handle.shutdown().await;
-        assert!(!socket.exists(), "shutdown removes the task socket");
+        assert!(!socket.exists(), "shutdown removes the unit socket");
         assert!(handle.wait().await.is_ok(), "wait observes clean shutdown");
     }
 

@@ -126,7 +126,7 @@ mod tests {
             &handle,
             "rustc-pool",
             &peer,
-            AppRequest::Status {
+            AppRequest::UnitStatus {
                 unit: UnitHash(Hash32([1; 32])),
             },
         )
@@ -142,7 +142,7 @@ mod tests {
             &empty,
             "rustc-pool",
             &PeerId::new("peer"),
-            AppRequest::Status {
+            AppRequest::UnitStatus {
                 unit: UnitHash(Hash32([2; 32])),
             },
         )

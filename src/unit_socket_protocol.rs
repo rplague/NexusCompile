@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::compile_protocol::{ArtifactRef, Hash32, UnitHash};
 
-pub const UNIT_SOCKET_PROTOCOL_VERSION: u16 = 4;
+pub const UNIT_SOCKET_PROTOCOL_VERSION: u16 = 5;
 pub const PLAN_CHUNK_SIZE: usize = 1024 * 1024;
 pub const MAX_FRAME: usize = 16 << 20;
 
@@ -37,25 +37,25 @@ pub enum SocketRequestBody {
         unit: UnitHash,
     },
     /// Begin a unit plan upload.
-    Start {
+    PlanStart {
         unit: UnitHash,
         plan_hash: Hash32,
         plan_len: u64,
         toolchain_id: String,
         target: String,
     },
-    Chunk {
+    PlanChunk {
         unit: UnitHash,
         offset: u64,
         #[serde(with = "serde_bytes")]
         data: Vec<u8>,
     },
     /// Run the uploaded plan.
-    Ready {
+    UnitReady {
         unit: UnitHash,
     },
     /// Read one artifact of a unit the daemon produced.
-    Artifact {
+    ArtifactFetch {
         unit: UnitHash,
         path: String,
         offset: u64,
@@ -65,7 +65,7 @@ pub enum SocketRequestBody {
         unit: UnitHash,
     },
     /// Put one locally produced artifact into this node's unit store.
-    UnitUpload {
+    ArtifactPut {
         unit: UnitHash,
         path: String,
         offset: u64,
@@ -116,7 +116,7 @@ pub enum SocketResponseBody {
         #[serde(with = "serde_bytes")]
         stderr: Vec<u8>,
     },
-    Chunk {
+    ArtifactChunk {
         unit: UnitHash,
         path: String,
         offset: u64,
@@ -168,7 +168,7 @@ mod tests {
 
     #[test]
     fn artifact_put_round_trip() {
-        let request = SocketRequest::new(SocketRequestBody::UnitUpload {
+        let request = SocketRequest::new(SocketRequestBody::ArtifactPut {
             unit: UnitHash(Hash32([3; 32])),
             path: "libdemo.rlib".into(),
             offset: 7,
@@ -184,7 +184,7 @@ mod tests {
 
     #[test]
     fn request_and_response_roundtrip() {
-        let request = SocketRequest::new(SocketRequestBody::Start {
+        let request = SocketRequest::new(SocketRequestBody::PlanStart {
             unit: UnitHash(Hash32([1; 32])),
             plan_hash: Hash32([2; 32]),
             plan_len: 3,

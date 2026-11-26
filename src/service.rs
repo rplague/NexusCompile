@@ -103,7 +103,7 @@ fn dispatch(request: AppRequest, app: &AppState) -> AppResponse {
             app.provider
                 .reserve(consumer, unit, slots, plan_hash, toolchain_id, target)
         }
-        AppRequest::TaskReady { unit, lease_id } => {
+        AppRequest::UnitReady { unit, lease_id } => {
             let Some(entry) = app.provider.unit_entry(&unit) else {
                 log_unit_error(
                     "remote-provider",
@@ -182,23 +182,23 @@ fn dispatch(request: AppRequest, app: &AppState) -> AppResponse {
             });
             AppResponse::Ack
         }
-        AppRequest::FetchUnit { unit } => {
+        AppRequest::UnitFetch { unit } => {
             let Some(artifacts) = app.cache.lookup(&unit) else {
                 return AppResponse::error(ErrorCode::NotFound, "cache miss");
             };
-            AppResponse::Cached {
+            AppResponse::Hit {
                 unit,
                 artifacts,
                 lease_id: app.provider.create_lease(unit),
             }
         }
-        AppRequest::Status { unit } => app.provider.status(unit),
+        AppRequest::UnitStatus { unit } => app.provider.status(unit),
         AppRequest::Cancel { unit } => {
             let response = app.provider.cancel(unit);
             PlanStore::new(&app.workspace).remove_plan_dir(&unit);
             response
         }
-        AppRequest::ResultAck { lease_id } => {
+        AppRequest::Ack { lease_id } => {
             let Some(unit) = app.provider.result_ack(lease_id) else {
                 return AppResponse::error(ErrorCode::NotFound, "unknown lease");
             };
@@ -235,13 +235,13 @@ fn dispatch(request: AppRequest, app: &AppState) -> AppResponse {
                 Err(error) => AppResponse::error(ErrorCode::Internal, error.to_string()),
             }
         }
-        AppRequest::ArtifactGet {
+        AppRequest::ArtifactFetch {
             unit,
             path,
             offset,
             len,
         } => match app.cache.store().read_chunk(&unit, &path, offset, len as usize) {
-            Ok(data) => AppResponse::Chunk {
+            Ok(data) => AppResponse::ArtifactChunk {
                 unit,
                 path,
                 offset,
@@ -435,7 +435,7 @@ mod tests {
             other => panic!("expected granted, got {other:?}"),
         };
 
-        let request = encode_request(AppRequest::TaskReady { unit, lease_id });
+        let request = encode_request(AppRequest::UnitReady { unit, lease_id });
         let response = decode_response(&handle_app_payload(&request, &context).unwrap());
         // 校验推迟到分配 slot 之后：这里只接收，不解码。
         assert_eq!(response.body, AppResponse::Ack);
@@ -493,7 +493,7 @@ mod tests {
             other => panic!("expected granted, got {other:?}"),
         };
 
-        let request = encode_request(AppRequest::TaskReady { unit, lease_id });
+        let request = encode_request(AppRequest::UnitReady { unit, lease_id });
         let response = decode_response(&handle_app_payload(&request, &context).unwrap());
         assert_eq!(response.body, AppResponse::Ack);
         assert_eq!(context.job_queue.len(), 1);
@@ -511,10 +511,10 @@ mod tests {
         let output = seed_output(&context, unit, b"cached");
         let free_slots = context.provider.free_slots();
 
-        let request = encode_request(AppRequest::FetchUnit { unit });
+        let request = encode_request(AppRequest::UnitFetch { unit });
         let response = decode_response(&handle_app_payload(&request, &context).unwrap());
         let lease_id = match response.body {
-            AppResponse::Cached {
+            AppResponse::Hit {
                 unit: cached_unit,
                 artifacts,
                 lease_id,
@@ -528,7 +528,7 @@ mod tests {
         assert!(context.provider.unit_entry(&unit).is_none());
         assert_eq!(context.provider.free_slots(), free_slots);
 
-        let request = encode_request(AppRequest::ResultAck { lease_id });
+        let request = encode_request(AppRequest::Ack { lease_id });
         let response = decode_response(&handle_app_payload(&request, &context).unwrap());
         assert_eq!(response.body, AppResponse::Ack);
         assert!(context.cache.lookup(&unit).is_some());
@@ -538,7 +538,7 @@ mod tests {
     fn fetch_unit_miss_returns_not_found() {
         let dir = TempDir::new("service-fetch-cached-miss");
         let context = context(&dir);
-        let request = encode_request(AppRequest::FetchUnit {
+        let request = encode_request(AppRequest::UnitFetch {
             unit: UnitHash(Hash32([11; 32])),
         });
         let response = decode_response(&handle_app_payload(&request, &context).unwrap());
@@ -597,7 +597,7 @@ mod tests {
             )
             .unwrap();
 
-        let request = encode_request(AppRequest::ArtifactGet {
+        let request = encode_request(AppRequest::ArtifactFetch {
             unit,
             path: "libdemo.rlib".into(),
             offset: 0,
@@ -605,7 +605,7 @@ mod tests {
         });
         let response = decode_response(&handle_app_payload(&request, &context).unwrap());
         match response.body {
-            AppResponse::Chunk { data, path, .. } => {
+            AppResponse::ArtifactChunk { data, path, .. } => {
                 assert_eq!(data, b"artifact");
                 assert_eq!(path, "libdemo.rlib");
             }
@@ -678,12 +678,12 @@ mod tests {
             AppResponse::Ack
         );
 
-        let request = encode_request(AppRequest::ResultAck { lease_id });
+        let request = encode_request(AppRequest::Ack { lease_id });
         let response = decode_response(&handle_app_payload(&request, &context).unwrap());
         assert_eq!(response.body, AppResponse::Ack);
         assert!(context.provider.unit_entry(&ack_unit).is_none());
 
-        let request = encode_request(AppRequest::Status { unit: ack_unit });
+        let request = encode_request(AppRequest::UnitStatus { unit: ack_unit });
         let response = decode_response(&handle_app_payload(&request, &context).unwrap());
         assert!(matches!(
             response.body,

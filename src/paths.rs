@@ -65,17 +65,17 @@ pub fn cache_path() -> PathBuf {
 }
 
 /// Local wrapper -> unit socket.
-pub fn task_socket_path() -> PathBuf {
-    if let Some(path) = env_path("NEXUSCOMPILE_TASK_SOCKET") {
+pub fn unit_socket_path() -> PathBuf {
+    if let Some(path) = env_path("NEXUSCOMPILE_UNIT_SOCKET") {
         return path;
     }
     if let Some(path) = env_path("NEXUSCOMPILE_SOCKET") {
-        return path.with_file_name("task.sock");
+        return path.with_file_name("unit.sock");
     }
     if let Some(runtime) = env_path("XDG_RUNTIME_DIR") {
-        return runtime.join("nexus-compile-task.sock");
+        return runtime.join("nexus-compile-unit.sock");
     }
-    env::temp_dir().join(format!("nexus-compile-{}-task.sock", safe_user()))
+    env::temp_dir().join(format!("nexus-compile-{}-unit.sock", safe_user()))
 }
 
 fn safe_user() -> String {

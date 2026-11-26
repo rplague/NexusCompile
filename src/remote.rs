@@ -21,9 +21,9 @@ use tokio::time::{sleep, timeout};
 
 const CACHE_FETCH_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Bytes requested per `ArtifactGet`.
+/// Bytes requested per `ArtifactFetch`.
 const ARTIFACT_CHUNK: u64 = 4 * 1024 * 1024;
-/// Deadline for a single `ArtifactGet`.
+/// Deadline for a single `ArtifactFetch`.
 const ARTIFACT_TIMEOUT: Duration = Duration::from_secs(60);
 /// Deadline for fetching all missing dependency units of one job.
 const IMPORT_TOTAL: Duration = Duration::from_secs(300);
@@ -154,7 +154,7 @@ impl Coordinator {
             job.requirements.toolchain.target.clone(),
         ) {
             AppResponse::Granted { lease_id, .. } => LocalAdmission::Reserved(lease_id),
-            AppResponse::Cached { .. } => {
+            AppResponse::Hit { .. } => {
                 // 本地缓存已在 process_task 查过且未命中，这个 Done 条目不可用；
                 // 丢掉它，下一轮重新编译，避免一直拿到同一个缓存答复。
                 self.provider.discard_unit(unit);
@@ -502,14 +502,14 @@ impl Coordinator {
                     AppRequest::Cancel { unit },
                 )
                 .await;
-                self.retry_provider(&provider, &unit_text, &format!("upload_error message={error}"));
+                self.retry_provider(&provider, &unit_text, &format!("put_error message={error}"));
                 return Some(Err(JobError::new("put_error", error)));
             }
             match control::send(
                 &self.control,
                 &self.config.service_name,
                 &provider,
-                AppRequest::TaskReady {
+                AppRequest::UnitReady {
                     unit,
                     lease_id: lease,
                 },
@@ -631,20 +631,20 @@ impl RemoteTransfer {
     ) -> Result<Vec<ArtifactRef>, String> {
         let response = timeout(
             CACHE_FETCH_TIMEOUT,
-            self.send(provider, AppRequest::FetchUnit { unit }),
+            self.send(provider, AppRequest::UnitFetch { unit }),
         )
         .await
         .map_err(|_| "unit fetch timeout".to_string())??;
 
         match response {
-            AppResponse::Cached {
+            AppResponse::Hit {
                 unit: cached_unit,
                 artifacts,
                 lease_id,
             } if cached_unit == unit => {
                 let result = self.fetch_artifacts(provider, unit, artifacts).await;
                 let _ = self
-                    .send(provider, AppRequest::ResultAck { lease_id })
+                    .send(provider, AppRequest::Ack { lease_id })
                     .await;
                 result
             }
@@ -689,9 +689,9 @@ impl RemoteTransfer {
     ) -> RemoteOutcome {
         let poll = async {
             loop {
-                let response = self.send(provider, AppRequest::Status { unit }).await;
+                let response = self.send(provider, AppRequest::UnitStatus { unit }).await;
                 match response {
-                    Ok(AppResponse::TaskStatus { state }) => match state {
+                    Ok(AppResponse::UnitStatus { state }) => match state {
                         UnitState::Done { artifacts, .. } => {
                             let artifacts =
                                 match self.fetch_artifacts(provider, unit, artifacts).await {
@@ -699,7 +699,7 @@ impl RemoteTransfer {
                                     Err(_) => return RemoteOutcome::Retry,
                                 };
                             let _ = self
-                                .send(provider, AppRequest::ResultAck { lease_id: lease })
+                                .send(provider, AppRequest::Ack { lease_id: lease })
                                 .await;
                             return RemoteOutcome::Success(artifacts);
                         }
@@ -779,7 +779,7 @@ impl RemoteTransfer {
                 ARTIFACT_TIMEOUT,
                 self.send(
                     provider,
-                    AppRequest::ArtifactGet {
+                    AppRequest::ArtifactFetch {
                         unit,
                         path: path.to_string(),
                         offset,
@@ -790,7 +790,7 @@ impl RemoteTransfer {
             .await
             .map_err(|_| "artifact fetch timeout".to_string())??;
             match response {
-                AppResponse::Chunk {
+                AppResponse::ArtifactChunk {
                     data: chunk,
                     offset: chunk_offset,
                     ..
@@ -899,8 +899,8 @@ mod tests {
                 AppResponse::error(crate::compile_protocol::ErrorCode::NotFound, "miss")
             } else {
                 match request {
-                    AppRequest::FetchUnit { unit } => match self.units.get(&unit) {
-                        Some(artifacts) => AppResponse::Cached {
+                    AppRequest::UnitFetch { unit } => match self.units.get(&unit) {
+                        Some(artifacts) => AppResponse::Hit {
                             unit,
                             artifacts: artifacts.clone(),
                             lease_id: LeaseId::new(),
@@ -910,7 +910,7 @@ mod tests {
                             "cache miss",
                         ),
                     },
-                    AppRequest::ArtifactGet {
+                    AppRequest::ArtifactFetch {
                         unit,
                         path,
                         offset,
@@ -921,7 +921,7 @@ mod tests {
                         let data = artifacts.get(&(unit, path.clone())).unwrap_or(&empty);
                         let start = (offset as usize).min(data.len());
                         let end = (start + len as usize).min(data.len());
-                        AppResponse::Chunk {
+                        AppResponse::ArtifactChunk {
                             unit,
                             path,
                             offset,

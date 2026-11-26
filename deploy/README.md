@@ -78,14 +78,14 @@ Neither `remove` nor `purge` deletes runtime data under `/var/lib/<pkg>/`, and n
 | `NEXUSCOMPILE_CONFIG` | Configuration file | `/etc/<pkg>/config.toml` |
 | `NEXUSCOMPILE_LOG_PATH` | Log directory | `/var/lib/<pkg>` |
 | `NEXUSCOMPILE_CACHE` | Result cache directory | `$NEXUSCOMPILE_HOME/cache` when unset |
-| `NEXUSCOMPILE_SOCKET` | Compatibility path base for the task socket | `/run/<pkg>/nexus.sock` under systemd |
-| `NEXUSCOMPILE_TASK_SOCKET` | Task socket used by `nexus-rustc` | `/run/<pkg>/task.sock` under systemd |
+| `NEXUSCOMPILE_SOCKET` | Compatibility path base for the unit socket | `/run/<pkg>/nexus.sock` under systemd |
+| `NEXUSCOMPILE_UNIT_SOCKET` | Unit socket used by `nexus-rustc` | `/run/<pkg>/unit.sock` under systemd |
 | `RUSTUP_HOME` | Private rustup toolchain root | `/var/lib/<pkg>/toolchains/rustup` |
 | `CARGO_HOME` | Private rustup proxy/cargo root | `/var/lib/<pkg>/toolchains/cargo` |
 
 `deploy/service.service` sets `NEXUSCOMPILE_SOCKET=/run/<pkg>/nexus.sock` and uses
-`RuntimeDirectory=<pkg>` with mode `0770`. The task socket is
-`/run/<pkg>/task.sock`, mode `0660`, owned by `nexusnet:nexusnet`. Users that should
+`RuntimeDirectory=<pkg>` with mode `0770`. The unit socket is
+`/run/<pkg>/unit.sock`, mode `0660`, owned by `nexusnet:nexusnet`. Users that should
 use cargo acceleration must be members of the `nexusnet` group. `PrivateTmp=true`
 is kept; the socket is not placed in `/tmp`.
 

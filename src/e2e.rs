@@ -345,12 +345,12 @@ mod local_remote {
         };
         let remote = PeerId::new("provider-full");
         let mock = Arc::new(MockControl::new(vec![
-            Ok(AppResponse::Cached {
+            Ok(AppResponse::Hit {
                 unit,
                 artifacts: vec![artifact],
                 lease_id: LeaseId::new(),
             }),
-            Ok(AppResponse::Chunk {
+            Ok(AppResponse::ArtifactChunk {
                 unit,
                 path: "libdemo.rlib".into(),
                 offset: 0,
@@ -380,7 +380,7 @@ mod local_remote {
         assert_eq!(artifacts.len(), 1);
         assert!(cache.lookup(&unit).is_some());
         assert_eq!(mock.sent().len(), 3);
-        assert!(matches!(mock.sent()[0].1, AppRequest::FetchUnit { .. }));
+        assert!(matches!(mock.sent()[0].1, AppRequest::UnitFetch { .. }));
     }
 
     #[tokio::test]
@@ -431,12 +431,12 @@ mod local_remote {
         };
 
         let mock = Arc::new(MockControl::new(vec![
-            Ok(AppResponse::Cached {
+            Ok(AppResponse::Hit {
                 unit,
                 artifacts: vec![artifact],
                 lease_id: LeaseId::new(),
             }),
-            Ok(AppResponse::Chunk {
+            Ok(AppResponse::ArtifactChunk {
                 unit,
                 path: "libdemo.rlib".into(),
                 offset: 0,

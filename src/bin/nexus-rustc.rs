@@ -145,7 +145,7 @@ fn try_remote(
 ) -> Result<RustcOutcome, WrapperError> {
     let cwd = env::current_dir()?;
     let mut client = UnitSocketClient::connect(
-        &paths::task_socket_path(),
+        &paths::unit_socket_path(),
         Duration::from_secs(SOCKET_TIMEOUT_SECS),
     )?;
     wait_for_extern_siblings(&cwd, &invocation.args);
@@ -310,7 +310,7 @@ impl<S: Read + Write> UnitSocketClient<S> {
         toolchain_id: String,
         target: String,
     ) -> Result<(), WrapperError> {
-        self.expect_ack(SocketRequestBody::Start {
+        self.expect_ack(SocketRequestBody::PlanStart {
             unit,
             plan_hash,
             plan_len,
@@ -323,7 +323,7 @@ impl<S: Read + Write> UnitSocketClient<S> {
         let mut offset = 0;
         while offset < plan.len() {
             let end = (offset + PLAN_CHUNK_SIZE).min(plan.len());
-            self.expect_ack(SocketRequestBody::Chunk {
+            self.expect_ack(SocketRequestBody::PlanChunk {
                 unit,
                 offset: offset as u64,
                 data: plan[offset..end].to_vec(),
@@ -334,7 +334,7 @@ impl<S: Read + Write> UnitSocketClient<S> {
     }
 
     fn ready(&mut self, unit: UnitHash) -> Result<SocketResponseBody, WrapperError> {
-        self.request(SocketRequestBody::Ready { unit })
+        self.request(SocketRequestBody::UnitReady { unit })
     }
 
     fn ack(&mut self, unit: UnitHash) -> Result<(), WrapperError> {
@@ -373,13 +373,13 @@ impl<S: Read + Write> UnitSocketClient<S> {
         let mut offset = 0u64;
         while offset < artifact.size {
             let len = ((artifact.size - offset).min(PLAN_CHUNK_SIZE as u64)) as u32;
-            match self.request(SocketRequestBody::Artifact {
+            match self.request(SocketRequestBody::ArtifactFetch {
                 unit,
                 path: artifact.path.clone(),
                 offset,
                 len,
             })? {
-                SocketResponseBody::Chunk {
+                SocketResponseBody::ArtifactChunk {
                     data: chunk,
                     offset: chunk_offset,
                     ..
@@ -602,7 +602,7 @@ fn put_unit_artifacts(invocation: &Invocation, started: SystemTime, unit: Option
         return;
     }
     let Ok(mut client) =
-        UnitSocketClient::connect(&paths::task_socket_path(), Duration::from_secs(30))
+        UnitSocketClient::connect(&paths::unit_socket_path(), Duration::from_secs(30))
     else {
         return;
     };
@@ -653,7 +653,7 @@ fn put_artifact(
     loop {
         let end = (offset + PLAN_CHUNK_SIZE).min(data.len());
         let done = end == data.len();
-        client.request(SocketRequestBody::UnitUpload {
+        client.request(SocketRequestBody::ArtifactPut {
             unit,
             path: path.to_string(),
             offset: offset as u64,
@@ -721,10 +721,10 @@ mod tests {
     ) -> thread::JoinHandle<()> {
         thread::spawn(move || {
             let request: SocketRequest = read_message(&mut server).unwrap();
-            assert!(matches!(request.body, SocketRequestBody::Artifact { .. }));
+            assert!(matches!(request.body, SocketRequestBody::ArtifactFetch { .. }));
             write_message(
                 &mut server,
-                &SocketResponse::new(SocketResponseBody::Chunk {
+                &SocketResponse::new(SocketResponseBody::ArtifactChunk {
                     unit: UnitHash(Hash32([1; 32])),
                     path: output.path.clone(),
                     offset: 0,
@@ -803,7 +803,7 @@ mod tests {
         let (client, mut server) = UnixStream::pair().unwrap();
         let server = thread::spawn(move || {
             let request: SocketRequest = read_message(&mut server).unwrap();
-            assert!(matches!(request.body, SocketRequestBody::Start { .. }));
+            assert!(matches!(request.body, SocketRequestBody::PlanStart { .. }));
             write_message(
                 &mut server,
                 &SocketResponse::new(SocketResponseBody::Ack),
@@ -811,7 +811,7 @@ mod tests {
             .unwrap();
 
             let request: SocketRequest = read_message(&mut server).unwrap();
-            assert!(matches!(request.body, SocketRequestBody::Chunk { .. }));
+            assert!(matches!(request.body, SocketRequestBody::PlanChunk { .. }));
             write_message(
                 &mut server,
                 &SocketResponse::new(SocketResponseBody::Ack),
