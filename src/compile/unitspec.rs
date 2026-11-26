@@ -688,6 +688,7 @@ fn join_logical(prefix: &str, rest: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeSet;
     use std::fs;
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -955,5 +956,141 @@ macro_rules! helper { () => {}; }
         assert_eq!(files.len(), 1);
         assert_eq!(unresolved.len(), 1);
         assert!(matches!(unresolved[0], Unresolved::ModuleLevelMacro { .. }));
+    }
+
+    // ---- differential harness: our walk vs rustc's own dep-info ----
+
+    fn run_rustc(root: &Path, src: &Path, cfgs: &[&str]) -> std::process::Output {
+        let out = root.join("rustc-out");
+        fs::create_dir_all(&out).unwrap();
+        let mut command = std::process::Command::new("rustc");
+        command
+            .arg("--crate-name")
+            .arg("walk")
+            .arg("--crate-type")
+            .arg("lib")
+            .arg("--edition")
+            .arg("2021")
+            .arg("--emit=dep-info")
+            .arg("-o")
+            .arg(&out)
+            .arg(src);
+        for cfg in cfgs {
+            command.arg("--cfg").arg(cfg);
+        }
+        command.output().expect("spawn rustc")
+    }
+
+    /// Files rustc actually read, as paths relative to `root`.
+    fn rustc_depinfo(root: &Path, src: &Path, cfgs: &[&str]) -> BTreeSet<String> {
+        let output = run_rustc(root, src, cfgs);
+        assert!(
+            output.status.success(),
+            "rustc rejected the fixture: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let text = fs::read_to_string(root.join("rustc-out/walk.d")).expect("rustc dep-info");
+        let joined = text.replace("\\\n", " ");
+        let mut files = BTreeSet::new();
+        for line in joined.lines() {
+            let Some((_, deps)) = line.split_once(':') else {
+                continue;
+            };
+            for dep in deps.split_whitespace() {
+                if let Ok(rest) = Path::new(dep).strip_prefix(root) {
+                    files.insert(rest.to_string_lossy().into_owned());
+                }
+            }
+        }
+        files
+    }
+
+    /// Files our walker derives, in the same `root`-relative form.
+    fn walk_inputs(root: &Path, src: &Path, cfgs: &[&str]) -> BTreeSet<String> {
+        // `cfgs` is consumed by the walker from Phase 3 onwards.
+        let _ = cfgs;
+        let layout = UnitLayout {
+            cwd: root,
+            manifest_dir: root,
+            out_dir: None,
+        };
+        let mut args = args_for(src.to_path_buf());
+        args.emit.clear();
+        let (files, _unresolved) = walk_unit(&args, &layout, &empty_env()).expect("walk_unit");
+        files
+            .iter()
+            .filter_map(|file| file.logical.strip_prefix("pkg/").map(str::to_string))
+            .collect()
+    }
+
+    fn assert_same(root: &Path, src: &Path, cfgs: &[&str]) {
+        let rustc = rustc_depinfo(root, src, cfgs);
+        let walk = walk_inputs(root, src, cfgs);
+        let missing: Vec<&String> = rustc.difference(&walk).collect();
+        let extra: Vec<&String> = walk.difference(&rustc).collect();
+        assert!(
+            missing.is_empty() && extra.is_empty(),
+            "unitspec missing: {missing:?}\nrustc   extra:    {extra:?}"
+        );
+    }
+
+    fn assert_both_reject(root: &Path, src: &Path, cfgs: &[&str]) {
+        let output = run_rustc(root, src, cfgs);
+        assert!(
+            !output.status.success(),
+            "rustc accepted a construct it must reject"
+        );
+        let layout = UnitLayout {
+            cwd: root,
+            manifest_dir: root,
+            out_dir: None,
+        };
+        let walked = walk_unit(&args_for(src.to_path_buf()), &layout, &empty_env());
+        assert!(
+            walked.is_err(),
+            "unitspec accepted a construct rustc rejects"
+        );
+    }
+
+    #[test]
+    fn depinfo_plain_module() {
+        let dir = TempDir::new("diff-plain");
+        dir.write("src/lib.rs", "mod plain;\npub fn demo() {}\n");
+        dir.write("src/plain.rs", "pub fn plain() {}\n");
+        assert_same(&dir.path, &dir.path.join("src/lib.rs"), &[]);
+    }
+
+    #[test]
+    fn depinfo_cfg_any_false() {
+        let dir = TempDir::new("diff-cfg-any");
+        dir.write("src/lib.rs", "#[cfg(any())]\nmod gone;\n");
+        assert_same(&dir.path, &dir.path.join("src/lib.rs"), &[]);
+    }
+
+    #[test]
+    fn depinfo_path_attribute() {
+        let dir = TempDir::new("diff-path-attr");
+        dir.write("src/lib.rs", "#[path = \"alt/x.rs\"]\nmod x;\n");
+        dir.write("alt/x.rs", "mod y;\n");
+        dir.write("alt/y.rs", "pub fn y() {}\n");
+        assert_same(&dir.path, &dir.path.join("src/lib.rs"), &[]);
+    }
+
+    #[test]
+    fn depinfo_inline_nested() {
+        let dir = TempDir::new("diff-inline");
+        dir.write("src/lib.rs", "mod m {\n    mod n;\n}\n");
+        dir.write("src/m/n.rs", "pub fn n() {}\n");
+        assert_same(&dir.path, &dir.path.join("src/lib.rs"), &[]);
+    }
+
+    #[test]
+    fn depinfo_non_literal_path_rejected() {
+        let dir = TempDir::new("diff-path-literal");
+        dir.write(
+            "src/lib.rs",
+            "#[path = concat!(\"a\", \".rs\")]\nmod x;\n",
+        );
+        assert_both_reject(&dir.path, &dir.path.join("src/lib.rs"), &[]);
     }
 }
