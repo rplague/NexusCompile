@@ -14,7 +14,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use nexuscompile::compile::plan::{build_plan, encode_plan};
 use nexuscompile::compile::hash::hash_bytes;
-use nexuscompile::compile::unit::collect_unit;
+use nexuscompile::compile::unit::{Unit, collect_unit};
 use nexuscompile::compile::{ReviewError, review_invocation};
 use nexuscompile::compile_protocol::{ArtifactRef, Hash32, UnitHash};
 use nexuscompile::unit_socket_protocol::{
@@ -111,12 +111,28 @@ fn main() {
 pub fn run() -> ! {
     let invocation = Invocation::from_env();
     let incremental = invocation.env.get("CARGO_INCREMENTAL").map(String::as_str);
+
+    // Only types the uploader caches are worth a lookup: lib, rlib, proc-macro.
+    let manifest = if artifact_target(&invocation.args).is_some() {
+        current_manifest(&invocation)
+    } else {
+        None
+    };
     let mut unit = None;
+    if let Some(manifest) = &manifest
+        && let Ok(hash) = manifest.hash()
+    {
+        unit = Some(UnitHash(hash));
+        if let Some(outcome) = cached_outcome(&invocation, manifest) {
+            replay(outcome);
+        }
+    }
+
     if let Err(error) = review_invocation(&invocation.args, incremental) {
         log_fallback(&invocation.args, &format!("unsupported: {}", error.message));
         debug_review(&error);
     } else {
-        match try_remote(&invocation, &mut unit) {
+        match try_remote(&invocation, manifest) {
             Ok(outcome) => replay(outcome),
             Err(error) => {
                 log_fallback(&invocation.args, &error.to_string());
@@ -125,6 +141,40 @@ pub fn run() -> ! {
         }
     }
     run_rustc(&invocation, unit);
+}
+
+/// Recompute the manifest once. `None` means the cache cannot be consulted.
+fn current_manifest(invocation: &Invocation) -> Option<Unit> {
+    let cwd = env::current_dir().ok()?;
+    collect_unit(
+        &cwd,
+        Path::new(&invocation.rustc),
+        &invocation.args,
+        &invocation.env,
+    )
+    .ok()
+}
+
+/// Serve this invocation from the unit cache when the unit is already finished.
+///
+/// This deliberately does not consult `review_invocation`: artifacts uploaded
+/// by the fallback path (proc macros) are only reachable from here.
+fn cached_outcome(invocation: &Invocation, manifest: &Unit) -> Option<RustcOutcome> {
+    let cwd = env::current_dir().ok()?;
+    let out_dir = args::value(&invocation.args, "--out-dir")
+        .map(|value| resolve_path(&cwd, &value))?;
+    let unit = UnitHash(manifest.hash().ok()?);
+    let mut client = UnitSocketClient::connect(
+        &paths::unit_socket_path(),
+        Duration::from_secs(SOCKET_TIMEOUT_SECS),
+    )
+    .ok()?;
+    let SocketResponseBody::Hit { artifacts } = client.lookup(unit).ok()? else {
+        return None;
+    };
+    client.fetch_artifacts(unit, &artifacts, &out_dir).ok()?;
+    let _ = client.ack(unit);
+    Some(RustcOutcome::success())
 }
 
 /// Record why this invocation fell back to the real rustc.
@@ -141,7 +191,7 @@ fn log_fallback(args: &[String], reason: &str) {
 
 fn try_remote(
     invocation: &Invocation,
-    unit_out: &mut Option<UnitHash>,
+    manifest: Option<Unit>,
 ) -> Result<RustcOutcome, WrapperError> {
     let cwd = env::current_dir()?;
     let mut client = UnitSocketClient::connect(
@@ -149,19 +199,21 @@ fn try_remote(
         Duration::from_secs(SOCKET_TIMEOUT_SECS),
     )?;
     wait_for_extern_siblings(&cwd, &invocation.args);
-    let manifest = collect_unit(
-        &cwd,
-        Path::new(&invocation.rustc),
-        &invocation.args,
-        &invocation.env,
-    )
-    .map_err(|error| WrapperError::Manifest(error.to_string()))?;
+    let manifest = match manifest {
+        Some(manifest) => manifest,
+        None => collect_unit(
+            &cwd,
+            Path::new(&invocation.rustc),
+            &invocation.args,
+            &invocation.env,
+        )
+        .map_err(|error| WrapperError::Manifest(error.to_string()))?,
+    };
     let unit = UnitHash(
         manifest
             .hash()
             .map_err(|error| WrapperError::Manifest(error.to_string()))?,
     );
-    *unit_out = Some(unit);
     let out_dir = args::value(&invocation.args, "--out-dir")
         .map(|value| resolve_path(&cwd, &value))
         .ok_or(WrapperError::MissingOutDir)?;
