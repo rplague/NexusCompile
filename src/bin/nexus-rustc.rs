@@ -14,7 +14,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use nexuscompile::compile::plan::{build_plan, encode_plan};
 use nexuscompile::compile::hash::hash_bytes;
-use nexuscompile::compile::manifest::collect_manifest;
+use nexuscompile::compile::unit::collect_unit;
 use nexuscompile::compile::{ReviewError, review_invocation};
 use nexuscompile::compile_protocol::{ArtifactRef, Hash32, UnitHash};
 use nexuscompile::unit_socket_protocol::{
@@ -149,7 +149,7 @@ fn try_remote(
         Duration::from_secs(SOCKET_TIMEOUT_SECS),
     )?;
     wait_for_extern_siblings(&cwd, &invocation.args);
-    let manifest = collect_manifest(
+    let manifest = collect_unit(
         &cwd,
         Path::new(&invocation.rustc),
         &invocation.args,
@@ -158,7 +158,7 @@ fn try_remote(
     .map_err(|error| WrapperError::Manifest(error.to_string()))?;
     let unit = UnitHash(
         manifest
-            .digest()
+            .hash()
             .map_err(|error| WrapperError::Manifest(error.to_string()))?,
     );
     *unit_out = Some(unit);
@@ -632,14 +632,14 @@ fn put_unit_artifacts(invocation: &Invocation, started: SystemTime, unit: Option
 /// enough to produce one.
 fn current_unit(invocation: &Invocation) -> Option<UnitHash> {
     let cwd = env::current_dir().ok()?;
-    let manifest = collect_manifest(
+    let manifest = collect_unit(
         &cwd,
         Path::new(&invocation.rustc),
         &invocation.args,
         &invocation.env,
     )
     .ok()?;
-    manifest.digest().ok().map(UnitHash)
+    manifest.hash().ok().map(UnitHash)
 }
 
 fn put_artifact(

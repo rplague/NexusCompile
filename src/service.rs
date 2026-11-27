@@ -411,11 +411,11 @@ mod tests {
             ("CARGO_INCREMENTAL".into(), "0".into()),
         ]);
         let manifest =
-            crate::compile::manifest::collect_manifest(&project, Path::new("rustc"), &args, &env)
+            crate::compile::unit::collect_unit(&project, Path::new("rustc"), &args, &env)
                 .unwrap();
         let plan = crate::compile::plan::build_plan(&project, &args, &env, &manifest).unwrap();
         let plan_bytes = crate::compile::plan::encode_plan(&plan).unwrap();
-        let unit = UnitHash(manifest.digest().unwrap());
+        let unit = UnitHash(manifest.hash().unwrap());
         let plan_hash = crate::compile::hash::hash_bytes(&plan_bytes);
         let staging_dir = context.workspace.work_dir(&unit);
         fs::create_dir_all(&staging_dir).unwrap();
@@ -469,11 +469,11 @@ mod tests {
             ("CARGO_INCREMENTAL".into(), "0".into()),
         ]);
         let manifest =
-            crate::compile::manifest::collect_manifest(&project, Path::new("rustc"), &args, &env)
+            crate::compile::unit::collect_unit(&project, Path::new("rustc"), &args, &env)
                 .unwrap();
         let plan = crate::compile::plan::build_plan(&project, &args, &env, &manifest).unwrap();
         let plan_bytes = crate::compile::plan::encode_plan(&plan).unwrap();
-        let unit = UnitHash(manifest.digest().unwrap());
+        let unit = UnitHash(manifest.hash().unwrap());
         let plan_hash = crate::compile::hash::hash_bytes(&plan_bytes);
         let staging_dir = context.workspace.work_dir(&unit);
         fs::create_dir_all(&staging_dir).unwrap();

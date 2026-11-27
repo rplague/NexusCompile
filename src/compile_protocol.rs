@@ -59,7 +59,7 @@ impl<'de> Deserialize<'de> for Hash32 {
     }
 }
 
-/// Unit identity: `sha256(CBOR(ActionManifest))`.
+/// Unit identity: `sha256(CBOR(Unit))`.
 ///
 /// This is the only key any cache in the crate uses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]

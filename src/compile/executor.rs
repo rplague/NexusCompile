@@ -83,7 +83,7 @@ pub fn execute_job(
         log_compile_failure(
             source.as_str(),
             &hex_hash(&job.unit.0),
-            &prepared_job.manifest.crate_name,
+            &prepared_job.unit.crate_name,
             rustc,
             &invocation.cwd.to_string_lossy(),
             exit_code,
@@ -92,7 +92,7 @@ pub fn execute_job(
             &invocation.env,
             &output.stdout,
             &output.stderr,
-            Some(&prepared_job.manifest),
+            Some(&prepared_job.unit),
             Some(&job.plan_hash),
             Some(job.plan_size),
             Some(prepared_job.file_count),

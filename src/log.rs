@@ -12,7 +12,7 @@ use std::thread;
 use chrono::Local;
 use colored::{ColoredString, Colorize};
 
-use crate::compile::manifest::ActionManifest;
+use crate::compile::unit::Unit;
 use crate::compile_protocol::Hash32;
 use file::{append_file, maybe_check_and_roll};
 use format::{render_journald, render_stream, write_stream};
@@ -199,7 +199,7 @@ pub fn log_compile_failure(
     env: &HashMap<String, String>,
     stdout: &[u8],
     stderr: &[u8],
-    manifest: Option<&ActionManifest>,
+    manifest: Option<&Unit>,
     plan_hash: Option<&Hash32>,
     plan_size: Option<u64>,
     inline_file_count: Option<usize>,
@@ -286,13 +286,13 @@ fn log_args(source: &str, unit: &str, args: &[String]) {
 fn log_plan(
     source: &str,
     unit: &str,
-    manifest: Option<&ActionManifest>,
+    manifest: Option<&Unit>,
     plan_hash: Option<&Hash32>,
     plan_size: Option<u64>,
     inline_file_count: Option<usize>,
 ) {
     let manifest_digest = manifest
-        .and_then(|manifest| manifest.digest().ok())
+        .and_then(|manifest| manifest.hash().ok())
         .map(|digest| crate::compile::hash::hex_hash(&digest))
         .unwrap_or_else(|| "not_available".to_string());
     let manifest_inputs = manifest
@@ -317,24 +317,25 @@ fn log_plan(
     .emit();
 }
 
-fn log_externs(source: &str, unit: &str, args: &[String], manifest: Option<&ActionManifest>) {
+fn log_externs(source: &str, unit: &str, args: &[String], manifest: Option<&Unit>) {
     for (name, path) in extern_values(args) {
         let (size, sha256): (String, String) =
             match crate::compile::hash::hash_file(Path::new(&path)) {
                 Ok((hash, size)) => (size.to_string(), crate::compile::hash::hex_hash(&hash)),
                 Err(error) => ("error".to_string(), format!("error:{error}")),
             };
+        let file_name = Path::new(&path)
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
         let expected = manifest
             .and_then(|manifest| {
                 manifest
                     .inputs
                     .iter()
-                    .find(|input| input.path == format!("extern/{name}"))
+                    .find(|input| input.path == format!("extern/{file_name}"))
             })
-            .map(|input| match input.unit {
-                Some(unit) => format!("unit:{}", crate::compile::hash::hex_hash(&unit.0)),
-                None => format!("inline:size={}", input.size),
-            })
+            .map(|input| input.path.clone())
             .unwrap_or_else(|| "not_available".to_string());
         LogStruct::new(
             LogLevel::Error,

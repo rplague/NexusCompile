@@ -3,12 +3,12 @@ pub mod unit_cache;
 pub mod unit_store;
 pub mod executor;
 pub mod hash;
-pub mod manifest;
+pub mod unit;
 pub mod unitspec;
 
 use std::fmt;
 
-use crate::compile::manifest::ActionManifest;
+use crate::compile::unit::Unit;
 use crate::compile_protocol::{ArtifactRef, Hash32, UnitHash};
 use crate::util::args;
 
@@ -176,7 +176,7 @@ pub fn review_invocation(
 
 /// Build the immutable requirements for a fully decoded unit manifest.
 pub fn review_unit(
-    manifest: &ActionManifest,
+    manifest: &Unit,
     plan_hash: Hash32,
 ) -> Result<JobRequirements, ReviewError> {
     review_invocation(
@@ -192,7 +192,7 @@ pub fn review_unit(
     Ok(JobRequirements {
         unit: UnitHash(
             manifest
-                .digest()
+                .hash()
                 .map_err(|error| ReviewError::new("manifest_error", error.to_string()))?,
         ),
         plan_hash,

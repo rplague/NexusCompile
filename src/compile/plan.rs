@@ -8,70 +8,50 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::compile::hash::{hash_file, hex_hash};
-use crate::compile::manifest::ActionManifest;
+use crate::compile::unit::{Unit, read_unit_marker};
 use crate::compile::unit_cache::UnitCache;
 use crate::compile::{JobError, JobRequirements, ToolchainRequirement, review_unit};
 use crate::compile_protocol::{Hash32, UnitHash};
 use crate::log::{LogLevel, LogStruct};
 use crate::util::args;
-use crate::util::fs::{file_mode, set_mode};
+use crate::util::fs::set_mode;
 use crate::util::path::{resolve_path, safe_relative};
 
-pub const PLAN_SCHEMA: u16 = 5;
-
+/// A plan: the unit plus where each input's bytes come from.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct InlineFile {
-    pub path: String,
-    pub mode: u32,
-    #[serde(with = "serde_bytes")]
-    pub data: Vec<u8>,
+pub struct Plan {
+    pub unit: Unit,
+    pub sources: Vec<Source>,
 }
 
-/// One dependency artifact, addressed by the unit that produced it.
+/// Where one input's bytes come from. `sources[i]` belongs to `unit.inputs[i]`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct UnitRef {
-    /// Producing unit.
-    pub unit: UnitHash,
-    /// Artifact path inside that unit.
-    pub name: String,
-    /// Where the artifact is placed in this unit's work directory.
-    pub path: String,
-    pub mode: u32,
+#[serde(rename_all = "snake_case")]
+pub enum Source {
+    /// The bytes travel with the plan (sources, build script output).
+    Bytes(#[serde(with = "serde_bytes")] Vec<u8>),
+    /// The input is an artifact of another unit. Its name is the last segment
+    /// of the matching input path.
+    Artifact { unit: UnitHash },
 }
 
-/// The inputs of one unit: its own sources inline, its dependency artifacts by
-/// producing unit.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct UnitPlan {
-    pub schema: u16,
-    pub manifest: ActionManifest,
-    pub inline: Vec<InlineFile>,
-    pub deps: Vec<UnitRef>,
-}
-
-pub fn encode_plan(plan: &UnitPlan) -> Result<Vec<u8>, String> {
+pub fn encode_plan(plan: &Plan) -> Result<Vec<u8>, String> {
     let mut bytes = Vec::new();
     ciborium::ser::into_writer(plan, &mut bytes).map_err(|e| format!("encode unit plan: {e}"))?;
     Ok(bytes)
 }
 
-pub fn decode_plan(bytes: &[u8]) -> Result<UnitPlan, String> {
-    let plan: UnitPlan =
-        ciborium::de::from_reader(bytes).map_err(|e| format!("decode unit plan: {e}"))?;
-    if plan.schema != PLAN_SCHEMA {
-        return Err(format!("unsupported unit plan schema {}", plan.schema));
-    }
-    Ok(plan)
+pub fn decode_plan(bytes: &[u8]) -> Result<Plan, String> {
+    ciborium::de::from_reader(bytes).map_err(|e| format!("decode unit plan: {e}"))
 }
 
-/// Describe one unit's inputs: its own sources inline, its dependency
-/// artifacts by the unit that produced them.
+/// Describe one unit's inputs: where each input's bytes come from.
 pub fn build_plan(
     cwd: &Path,
     args: &[String],
     env: &HashMap<String, String>,
-    manifest: &ActionManifest,
-) -> Result<UnitPlan, String> {
+    manifest: &Unit,
+) -> Result<Plan, String> {
     let manifest_dir = env
         .get("CARGO_MANIFEST_DIR")
         .map(PathBuf::from)
@@ -91,8 +71,7 @@ pub fn build_plan(
         .find(|arg| !arg.starts_with('-') && resolve_path(cwd, arg).is_file())
         .map(|arg| resolve_path(cwd, arg));
 
-    let mut inline = Vec::new();
-    let mut referenced = Vec::new();
+    let mut sources = Vec::with_capacity(manifest.inputs.len());
 
     for input in &manifest.inputs {
         let real = if let Some(rest) = input.path.strip_prefix("pkg/") {
@@ -112,7 +91,12 @@ pub fn build_plan(
                 .ok_or_else(|| format!("missing dependency path {kind}/{name}"))?
         } else if let Some(name) = input.path.strip_prefix("extern/") {
             externs
-                .get(name)
+                .values()
+                .find(|path| {
+                    path.file_name()
+                        .map(|file| file.to_string_lossy() == name)
+                        .unwrap_or(false)
+                })
                 .cloned()
                 .ok_or_else(|| format!("missing extern {name}"))?
         } else if let Some(name) = input.path.strip_prefix("source/") {
@@ -129,91 +113,72 @@ pub fn build_plan(
             return Err(format!("unknown input path {}", input.path));
         };
 
-        let plan_path = if input.path.starts_with("extern/") {
-            real.file_name()
-                .map(|name| format!("extern/{}", name.to_string_lossy()))
-                .unwrap_or_else(|| input.path.clone())
-        } else {
-            input.path.clone()
-        };
-        let mode = file_mode(&real);
-
-        if let Some(unit) = input.unit {
-            let name = real
-                .file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-                .ok_or_else(|| format!("missing file name for {}", real.display()))?;
-            referenced.push(UnitRef {
-                unit,
-                name,
-                path: plan_path,
-                mode,
-            });
+        if input.path.starts_with("extern/") || input.path.starts_with("deps/dependency/") {
+            let unit = read_unit_marker(&real)
+                .ok_or_else(|| format!("unit_missing: {} for {}", real.display(), input.path))?;
+            sources.push(Source::Artifact { unit });
             continue;
         }
 
         let data = fs::read(&real).map_err(|e| format!("read {}: {e}", real.display()))?;
-        inline.push(InlineFile {
-            path: plan_path,
-            mode,
-            data,
-        });
+        sources.push(Source::Bytes(data));
     }
 
-    Ok(UnitPlan {
-        schema: PLAN_SCHEMA,
-        manifest: manifest.clone(),
-        inline,
-        deps: referenced,
+    Ok(Plan {
+        unit: manifest.clone(),
+        sources,
     })
 }
 
 /// Materialize a unit plan: sources from the plan, dependency artifacts from
 /// the unit store.
-pub fn materialize_plan(plan: &UnitPlan, cache: &UnitCache, root: &Path) -> io::Result<()> {
+pub fn materialize_plan(plan: &Plan, cache: &UnitCache, root: &Path) -> io::Result<()> {
     fs::create_dir_all(root.join("deps/dependency"))?;
     fs::create_dir_all(root.join("deps/native"))?;
-    for file in &plan.inline {
-        let relative = safe_relative(&file.path)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "unsafe plan path"))?;
-        let target = root.join(relative);
-        if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        fs::write(&target, &file.data)?;
-        set_mode(&target, file.mode)?;
+    if plan.sources.len() != plan.unit.inputs.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "plan sources do not match inputs",
+        ));
     }
-    for dep in &plan.deps {
-        let relative = safe_relative(&dep.path)
+    for (input, source) in plan.unit.inputs.iter().zip(&plan.sources) {
+        let relative = safe_relative(&input.path)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "unsafe plan path"))?;
-        let target = root.join(relative);
+        let target = root.join(&relative);
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent)?;
         }
-        let artifacts = cache.lookup(&dep.unit).ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::NotFound,
-                format!(
-                    "unit_missing: {} for {}",
-                    hex_hash(&dep.unit.0),
-                    dep.path
-                ),
-            )
-        })?;
-        let artifact = artifacts
-            .iter()
-            .find(|artifact| artifact.path == dep.name)
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::NotFound,
-                    format!(
-                        "unit_missing: {} has no {}",
-                        hex_hash(&dep.unit.0),
-                        dep.name
-                    ),
-                )
-            })?;
-        cache.store().materialize(&dep.unit, artifact, &target)?;
+        match source {
+            Source::Bytes(data) => {
+                fs::write(&target, data)?;
+                set_mode(&target, input.mode)?;
+            }
+            Source::Artifact { unit } => {
+                let name = relative
+                    .file_name()
+                    .ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::InvalidInput, "artifact path has no file name")
+                    })?
+                    .to_string_lossy()
+                    .into_owned();
+                let artifacts = cache.lookup(unit).ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::NotFound,
+                        format!("unit_missing: {} for {}", hex_hash(&unit.0), input.path),
+                    )
+                })?;
+                let artifact = artifacts
+                    .iter()
+                    .find(|artifact| artifact.path == name)
+                    .ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::NotFound,
+                            format!("unit_missing: {} has no {}", hex_hash(&unit.0), name),
+                        )
+                    })?;
+                cache.store().materialize(unit, artifact, &target)?;
+            }
+        }
     }
     Ok(())
 }
@@ -241,7 +206,7 @@ pub struct UnitJob {
 /// A decoded unit plan, materialized into its work directory.
 #[derive(Debug)]
 pub struct PreparedJob {
-    pub manifest: ActionManifest,
+    pub unit: Unit,
     pub invocation: RustcInvocation,
     pub file_count: usize,
 }
@@ -292,8 +257,8 @@ impl UnitJob {
         let plan = decode_plan(&self.plan_bytes)
             .map_err(|error| JobError::new("plan_error", error))?;
         let digest = plan
-            .manifest
-            .digest()
+            .unit
+            .hash()
             .map_err(|error| JobError::new("manifest_error", error.to_string()))?;
         if std::env::var_os("NEXUSCOMPILE_SCAN_LOG").is_some() {
             LogStruct::new(
@@ -302,7 +267,7 @@ impl UnitJob {
                 format!(
                     "digest={} manifest={}",
                     hex_hash(&digest),
-                    serde_json::to_string(&plan.manifest).unwrap_or_default()
+                    serde_json::to_string(&plan.unit).unwrap_or_default()
                 ),
             )
             .emit();
@@ -310,7 +275,7 @@ impl UnitJob {
         if UnitHash(digest) != self.unit {
             return Err(JobError::new("manifest_error", "manifest digest mismatch"));
         }
-        review_unit(&plan.manifest, self.plan_hash)
+        review_unit(&plan.unit, self.plan_hash)
             .map_err(|error| JobError::new(error.code, error.message))?;
 
         let work_out = self.work_dir.join("out");
@@ -323,19 +288,19 @@ impl UnitJob {
             .map_err(|error| {
                 JobError::new("plan_error", format!("materialize plan: {error}"))
             })?;
-        let invocation = prepare_invocation(&plan.manifest, &self.work_dir)
+        let invocation = prepare_invocation(&plan.unit, &self.work_dir)
             .map_err(|error| JobError::new("plan_error", error))?;
 
-        let file_count = plan.inline.len() + plan.deps.len();
+        let file_count = plan.sources.len();
         Ok(PreparedJob {
-            manifest: plan.manifest,
+            unit: plan.unit,
             invocation,
             file_count,
         })
     }
 }
 
-pub fn prepare_invocation(manifest: &ActionManifest, work: &Path) -> Result<RustcInvocation, String> {
+pub fn prepare_invocation(manifest: &Unit, work: &Path) -> Result<RustcInvocation, String> {
     let work_pkg = work.join("pkg");
     let work_out = work.join("out");
     let work_extern = work.join("extern");
@@ -541,11 +506,11 @@ fn add_extern(cwd: &Path, value: &str, result: &mut HashMap<String, PathBuf>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::compile::unit::Input;
     use crate::test_support::TempDir;
 
-    fn manifest() -> ActionManifest {
-        ActionManifest {
-            schema: crate::compile::manifest::MANIFEST_SCHEMA,
+    fn manifest() -> Unit {
+        Unit {
             toolchain_id: "test-toolchain".into(),
             target: String::new(),
             profile: String::new(),
@@ -565,21 +530,19 @@ mod tests {
             ],
             env: std::collections::BTreeMap::from([("CARGO_INCREMENTAL".into(), "0".into())]),
             inputs: Vec::new(),
-            outputs: Vec::new(),
             incremental: false,
         }
     }
 
-    fn plan(schema: u16, path: &str) -> UnitPlan {
-        UnitPlan {
-            schema,
-            manifest: manifest(),
-            inline: vec![InlineFile {
-                path: path.into(),
-                mode: 0o644,
-                data: b"pub fn f() {}\n".to_vec(),
-            }],
-            deps: Vec::new(),
+    fn plan(path: &str) -> Plan {
+        let mut unit = manifest();
+        unit.inputs = vec![Input {
+            path: path.into(),
+            mode: 0o644,
+        }];
+        Plan {
+            unit,
+            sources: vec![Source::Bytes(b"pub fn f() {}\n".to_vec())],
         }
     }
 
@@ -589,22 +552,13 @@ mod tests {
 
     #[test]
     fn plan_round_trip() {
-        let plan = plan(PLAN_SCHEMA, "pkg/src/lib.rs");
+        let plan = plan("pkg/src/lib.rs");
         let bytes = encode_plan(&plan).unwrap();
         assert_eq!(decode_plan(&bytes).unwrap(), plan);
     }
 
     #[test]
-    fn plan_rejects_old_schema() {
-        let mut bytes = Vec::new();
-        ciborium::ser::into_writer(&plan(PLAN_SCHEMA - 1, "pkg/src/lib.rs"), &mut bytes).unwrap();
-        assert!(decode_plan(&bytes).is_err(), "case: unsupported schema");
-    }
-
-    #[test]
     fn plan_splits_sources_from_artifacts() {
-        use crate::compile::manifest::UnitInput;
-
         let root = TempDir::new("plan-split");
         let project = root.join("project");
         let links = root.join("links");
@@ -613,23 +567,21 @@ mod tests {
         fs::write(project.join("src/lib.rs"), "pub fn f() {}\n").unwrap();
         fs::write(project.join("src/a.rs"), "pub fn a() {}\n").unwrap();
         fs::write(links.join("libdep.rlib"), b"rlib bytes").unwrap();
+        fs::write(links.join("libdep.rlib.nexus"), "03".repeat(32)).unwrap();
 
-        let mut manifest = manifest();
-        manifest.inputs = vec![
-            UnitInput {
+        let mut unit = manifest();
+        unit.inputs = vec![
+            Input {
                 path: "pkg/src/lib.rs".into(),
-                unit: None,
-                size: 0,
+                mode: 0o644,
             },
-            UnitInput {
+            Input {
                 path: "pkg/src/a.rs".into(),
-                unit: None,
-                size: 0,
+                mode: 0o644,
             },
-            UnitInput {
-                path: "deps/dependency/libdep.rlib".into(),
-                unit: Some(UnitHash(Hash32([3; 32]))),
-                size: 0,
+            Input {
+                path: "extern/libdep.rlib".into(),
+                mode: 0o644,
             },
         ];
         let env = HashMap::from([
@@ -643,16 +595,19 @@ mod tests {
             ),
         ]);
         let args = vec![
-            "-L".to_string(),
-            format!("dependency={}", links.display()),
+            "--extern".to_string(),
+            format!("dep={}", links.join("libdep.rlib").display()),
         ];
 
-        let unit = build_plan(&project, &args, &env, &manifest).unwrap();
-        assert_eq!(unit.inline.len(), 2);
-        assert_eq!(unit.deps.len(), 1);
-        assert_eq!(unit.deps[0].unit, UnitHash(Hash32([3; 32])));
-        assert_eq!(unit.deps[0].name, "libdep.rlib");
-        assert_eq!(unit.deps[0].path, "deps/dependency/libdep.rlib");
+        let plan = build_plan(&project, &args, &env, &unit).unwrap();
+        assert!(matches!(plan.sources[0], Source::Bytes(_)));
+        assert!(matches!(plan.sources[1], Source::Bytes(_)));
+        assert_eq!(
+            plan.sources[2],
+            Source::Artifact {
+                unit: UnitHash(Hash32([3; 32]))
+            }
+        );
     }
 
     #[test]
@@ -664,7 +619,7 @@ mod tests {
 
         for path in ["../escape", "/tmp/escape", "a/../../escape"] {
             assert!(
-                materialize_plan(&plan(PLAN_SCHEMA, path), &cache, &work).is_err(),
+                materialize_plan(&plan(path), &cache, &work).is_err(),
                 "case: {path}"
             );
             assert!(!work.join("escape").exists(), "case: {path} escaped");
@@ -690,17 +645,16 @@ mod tests {
             )
             .unwrap();
 
-        let mut unit = plan(PLAN_SCHEMA, "pkg/src/lib.rs");
-        unit.deps.push(UnitRef {
-            unit: dep,
-            name: "libdep.rlib".into(),
-            path: "deps/dependency/libdep.rlib".into(),
+        let mut plan = plan("pkg/src/lib.rs");
+        plan.unit.inputs.push(Input {
+            path: "extern/libdep.rlib".into(),
             mode: 0o644,
         });
+        plan.sources.push(Source::Artifact { unit: dep });
 
-        materialize_plan(&unit, &cache, &work).unwrap();
+        materialize_plan(&plan, &cache, &work).unwrap();
         assert_eq!(
-            fs::read(work.join("deps/dependency/libdep.rlib")).unwrap(),
+            fs::read(work.join("extern/libdep.rlib")).unwrap(),
             b"rlib bytes"
         );
     }
@@ -710,15 +664,16 @@ mod tests {
         let root = TempDir::new("plan-missing");
         let work = root.join("work");
         let cache = cache_for(&root);
-        let mut unit = plan(PLAN_SCHEMA, "pkg/src/lib.rs");
-        unit.deps.push(UnitRef {
-            unit: UnitHash(Hash32([8; 32])),
-            name: "libdep.rlib".into(),
-            path: "deps/dependency/libdep.rlib".into(),
+        let mut plan = plan("pkg/src/lib.rs");
+        plan.unit.inputs.push(Input {
+            path: "extern/libdep.rlib".into(),
             mode: 0o644,
         });
+        plan.sources.push(Source::Artifact {
+            unit: UnitHash(Hash32([8; 32])),
+        });
 
-        let error = materialize_plan(&unit, &cache, &work).unwrap_err();
+        let error = materialize_plan(&plan, &cache, &work).unwrap_err();
         assert!(error.to_string().contains("unit_missing"), "error: {error}");
     }
 
@@ -756,13 +711,13 @@ mod tests {
     #[test]
     fn unit_job_prepare_rejects_unsupported_invocation() {
         let root = TempDir::new("unit-job-unsupported");
-        let mut unit_plan = plan(PLAN_SCHEMA, "pkg/src/lib.rs");
-        unit_plan.manifest.args[3] = "bin".into();
+        let mut unit_plan = plan("pkg/src/lib.rs");
+        unit_plan.unit.args[3] = "bin".into();
         let mut bytes = Vec::new();
         ciborium::ser::into_writer(&unit_plan, &mut bytes).unwrap();
         let plan_path = root.join("plan");
         fs::write(&plan_path, &bytes).unwrap();
-        let unit = UnitHash(unit_plan.manifest.digest().unwrap());
+        let unit = UnitHash(unit_plan.unit.hash().unwrap());
         let hash = crate::compile::hash::hash_bytes(&bytes);
         let work = root.join("work");
         let cache = cache_for(&root);
@@ -785,12 +740,12 @@ mod tests {
     #[test]
     fn unit_job_defers_materialization_until_prepare() {
         let root = TempDir::new("unit-job-defer");
-        let plan = plan(PLAN_SCHEMA, "pkg/src/lib.rs");
+        let plan = plan("pkg/src/lib.rs");
         let mut bytes = Vec::new();
         ciborium::ser::into_writer(&plan, &mut bytes).unwrap();
         let plan_path = root.join("plan");
         fs::write(&plan_path, &bytes).unwrap();
-        let unit = UnitHash(plan.manifest.digest().unwrap());
+        let unit = UnitHash(plan.unit.hash().unwrap());
         let hash = crate::compile::hash::hash_bytes(&bytes);
         let work = root.join("work");
         let cache = cache_for(&root);
@@ -815,12 +770,12 @@ mod tests {
     #[test]
     fn unit_job_validates_plan_identity() {
         let root = TempDir::new("unit-job");
-        let plan = plan(PLAN_SCHEMA, "pkg/src/lib.rs");
+        let plan = plan("pkg/src/lib.rs");
         let mut bytes = Vec::new();
         ciborium::ser::into_writer(&plan, &mut bytes).unwrap();
         let plan_path = root.join("plan");
         fs::write(&plan_path, &bytes).unwrap();
-        let unit = UnitHash(plan.manifest.digest().unwrap());
+        let unit = UnitHash(plan.unit.hash().unwrap());
         let hash = crate::compile::hash::hash_bytes(&bytes);
         let len = bytes.len() as u64;
         let work = root.join("work");

@@ -1,6 +1,6 @@
 //! Local unit cache: one unit hash → the artifacts that unit produced.
 //!
-//! The unit hash is `sha256(CBOR(ActionManifest))`, the only key used by any
+//! The unit hash is `sha256(CBOR(Unit))`, the only key used by any
 //! cache in this crate. Artifact bytes live in [`UnitStore`] under the same key.
 
 use std::collections::HashMap;

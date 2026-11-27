@@ -1,6 +1,6 @@
 //! Local wrapper ↔ daemon unit protocol.
 //!
-//! Every message is addressed by the unit hash (`sha256(CBOR(ActionManifest))`);
+//! Every message is addressed by the unit hash (`sha256(CBOR(Unit))`);
 //! artifacts are selected by their path inside the unit.
 
 use std::io::{self, Read, Write};

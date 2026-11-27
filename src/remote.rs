@@ -1,6 +1,6 @@
 //! Consumer-side remote unit coordinator.
 
-use crate::compile::plan::{UnitJob, UnitPlan, decode_plan};
+use crate::compile::plan::{Plan, Source, UnitJob, decode_plan};
 use crate::compile::unit_cache::UnitCache;
 use crate::compile::executor;
 use crate::compile::hash::hex_hash;
@@ -325,16 +325,19 @@ impl Coordinator {
         let plan =
             decode_plan(&job.plan_bytes).map_err(|error| JobError::new("plan_error", error))?;
         let mut seen = std::collections::HashSet::new();
-        for dep in &plan.deps {
-            if self.cache.has_unit(&dep.unit) || !seen.insert(dep.unit) {
+        for (input, source) in plan.unit.inputs.iter().zip(&plan.sources) {
+            let Source::Artifact { unit } = source else {
+                continue;
+            };
+            if self.cache.has_unit(unit) || !seen.insert(*unit) {
                 continue;
             }
-            if self.fetch_unit(dep.unit).await.is_some() {
+            if self.fetch_unit(*unit).await.is_some() {
                 continue;
             }
             return Err(JobError::new(
                 "unit_missing",
-                format!("unit {} for {}", hex_hash(&dep.unit.0), dep.path),
+                format!("unit {} for {}", hex_hash(&unit.0), input.path),
             ));
         }
         Ok(())
@@ -346,21 +349,24 @@ impl Coordinator {
     /// artifacts of that unit along with it.
     async fn fetch_missing_units(
         &self,
-        plan: &UnitPlan,
+        plan: &Plan,
         requester: &PeerId,
     ) -> Result<(), JobError> {
         let mut seen = std::collections::HashSet::new();
         let mut missing = Vec::new();
-        for dep in &plan.deps {
-            if !self.cache.has_unit(&dep.unit) && seen.insert(dep.unit) {
-                missing.push((dep.unit, dep.path.clone()));
+        for source in &plan.sources {
+            if let Source::Artifact { unit } = source
+                && !self.cache.has_unit(unit)
+                && seen.insert(*unit)
+            {
+                missing.push(*unit);
             }
         }
         if missing.is_empty() {
             LogStruct::new(
                 LogLevel::Debug,
                 "unit import",
-                format!("deps={} imported=0", plan.deps.len()),
+                format!("units={} imported=0", plan.sources.len()),
             )
             .emit();
             return Ok(());
@@ -368,7 +374,7 @@ impl Coordinator {
 
         let deadline = Instant::now() + IMPORT_TOTAL;
         let mut imported = 0usize;
-        for (unit, path) in &missing {
+        for unit in &missing {
             if Instant::now() >= deadline {
                 return Err(JobError::new(
                     "unit_missing",
@@ -381,14 +387,14 @@ impl Coordinator {
             }
             return Err(JobError::new(
                 "unit_missing",
-                format!("unit {} for {}", hex_hash(&unit.0), path),
+                format!("unit {} could not be fetched", hex_hash(&unit.0)),
             ));
         }
 
         LogStruct::new(
             LogLevel::Debug,
             "unit import",
-            format!("deps={} imported={imported}", plan.deps.len()),
+            format!("units={} imported={imported}", plan.sources.len()),
         )
         .emit();
         Ok(())
@@ -808,9 +814,9 @@ impl RemoteTransfer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::compile::plan::{PLAN_SCHEMA, UnitRef};
+    use crate::compile::plan::{Plan, Source};
     use crate::compile::hash::hash_bytes;
-    use crate::compile::manifest::{ActionManifest, MANIFEST_SCHEMA};
+    use crate::compile::unit::Unit;
     use crate::compile_protocol::Envelope;
     use crate::control::{ControlPlane, new_control_handle, set};
     use crate::backend_protocol::{BackendError, WhoamiInfo};
@@ -946,9 +952,8 @@ mod tests {
         }
     }
 
-    fn fixture_manifest() -> ActionManifest {
-        ActionManifest {
-            schema: MANIFEST_SCHEMA,
+    fn fixture_manifest() -> Unit {
+        Unit {
             toolchain_id: "test".into(),
             target: String::new(),
             profile: String::new(),
@@ -959,7 +964,6 @@ mod tests {
             args: Vec::new(),
             env: BTreeMap::new(),
             inputs: Vec::new(),
-            outputs: Vec::new(),
             incremental: false,
         }
     }
@@ -972,19 +976,21 @@ mod tests {
         UnitHash(Hash32([value; 32]))
     }
 
-    fn plan_with(units: &[UnitHash]) -> UnitPlan {
-        UnitPlan {
-            schema: PLAN_SCHEMA,
-            manifest: fixture_manifest(),
-            inline: Vec::new(),
-            deps: units
+    fn plan_with(units: &[UnitHash]) -> Plan {
+        let mut unit = fixture_manifest();
+        unit.inputs = units
+            .iter()
+            .enumerate()
+            .map(|(index, _)| crate::compile::unit::Input {
+                path: format!("extern/libdep{index}.rlib"),
+                mode: 0o644,
+            })
+            .collect();
+        Plan {
+            unit,
+            sources: units
                 .iter()
-                .map(|unit| UnitRef {
-                    unit: *unit,
-                    name: "libdep.rlib".into(),
-                    path: "deps/dependency/libdep.rlib".into(),
-                    mode: 0o644,
-                })
+                .map(|unit| Source::Artifact { unit: *unit })
                 .collect(),
         }
     }

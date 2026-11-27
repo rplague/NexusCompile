@@ -17,11 +17,11 @@ mod local_remote {
     use std::path::{Path, PathBuf};
 
     use crate::compile::JobSource;
-    use crate::compile::plan::{UnitJob, build_plan, encode_plan};
+    use crate::compile::plan::{Source, UnitJob, build_plan, encode_plan};
     use crate::compile::unit_cache::UnitCache;
     use crate::compile::executor;
     use crate::compile::hash::{hash_bytes, hash_file};
-    use crate::compile::manifest::collect_manifest;
+    use crate::compile::unit::collect_unit;
     use crate::compile_protocol::{LeaseId, ArtifactRef, UnitHash};
     use crate::config::ServiceConfig;
     use crate::pool::{Consumer, Provider};
@@ -66,8 +66,8 @@ mod local_remote {
             ("PROFILE".into(), "debug".into()),
             ("CARGO_INCREMENTAL".into(), "0".into()),
         ]);
-        let manifest = collect_manifest(&project, Path::new("rustc"), &args, &env).unwrap();
-        let unit = UnitHash(manifest.digest().unwrap());
+        let manifest = collect_unit(&project, Path::new("rustc"), &args, &env).unwrap();
+        let unit = UnitHash(manifest.hash().unwrap());
         let plan = build_plan(&project, &args, &env, &manifest).unwrap();
         let plan_bytes = encode_plan(&plan).unwrap();
         let plan_path = root.join("plan");
@@ -220,18 +220,33 @@ mod local_remote {
             ("PROFILE".into(), "debug".into()),
             ("CARGO_INCREMENTAL".into(), "0".into()),
         ]);
-        let manifest = collect_manifest(&project, Path::new("rustc"), &args, &env).unwrap();
-        let unit = UnitHash(manifest.digest().unwrap());
+        let manifest = collect_unit(&project, Path::new("rustc"), &args, &env).unwrap();
+        let unit = UnitHash(manifest.hash().unwrap());
         let plan = build_plan(&project, &args, &env, &manifest).unwrap();
+        let artifacts: Vec<&str> = plan
+            .unit
+            .inputs
+            .iter()
+            .zip(&plan.sources)
+            .filter(|(_, source)| matches!(source, Source::Artifact { .. }))
+            .map(|(input, _)| input.path.as_str())
+            .collect();
+        assert!(artifacts.contains(&"extern/libdep-2222222222222222.rmeta"));
         assert!(
-            !plan.deps.iter().any(|dep| dep.path.contains("libnoise")),
-            "an artifact outside the closure must not be referenced"
-        );
-        assert!(plan.deps.iter().any(|dep| dep.path.contains("libleaf")));
-        assert!(
-            plan.inline
+            artifacts
                 .iter()
-                .any(|file| file.path.ends_with("src/lib.rs"))
+                .any(|path| path.contains("libleaf-1111111111111111")),
+            "the closure of the extern must be an input"
+        );
+        assert!(
+            !artifacts.iter().any(|path| path.contains("libnoise")),
+            "an artifact outside the closure must not be an input"
+        );
+        assert!(
+            plan.unit
+                .inputs
+                .iter()
+                .any(|input| input.path.ends_with("src/lib.rs"))
         );
 
         let plan_bytes = encode_plan(&plan).unwrap();

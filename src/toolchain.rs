@@ -9,7 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use toml_edit::{ArrayOfTables, DocumentMut, Item, Table, value};
 
-use crate::compile::manifest::{target_installed, toolchain_info};
+use crate::compile::unit::{target_installed, toolchain_info};
 use crate::compile::{ToolchainInfo, ToolchainRequirement};
 use crate::compile_protocol::ToolchainCapability;
 use crate::config::{ServiceConfig, ToolchainEntry};
@@ -498,7 +498,7 @@ fn run(command: &mut Command) -> Result<Output, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::compile::manifest::toolchain_id;
+    use crate::compile::unit::toolchain_id;
     use crate::test_support::TempDir;
 
     #[test]
