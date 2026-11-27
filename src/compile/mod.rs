@@ -178,6 +178,7 @@ pub fn review_invocation(
 pub fn review_unit(
     manifest: &Unit,
     plan_hash: Hash32,
+    target: &str,
 ) -> Result<JobRequirements, ReviewError> {
     review_invocation(
         &manifest.args,
@@ -198,7 +199,7 @@ pub fn review_unit(
         plan_hash,
         toolchain: ToolchainRequirement {
             id: manifest.toolchain_id.clone(),
-            target: manifest.target.clone(),
+            target: target.to_string(),
         },
         slots: 1,
     })

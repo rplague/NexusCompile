@@ -14,7 +14,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use nexuscompile::compile::plan::{build_plan, encode_plan};
 use nexuscompile::compile::hash::hash_bytes;
-use nexuscompile::compile::unit::{Unit, collect_unit};
+use nexuscompile::compile::unit::{Unit, collect_unit, unit_target};
 use nexuscompile::compile::{ReviewError, review_invocation};
 use nexuscompile::compile_protocol::{ArtifactRef, Hash32, UnitHash};
 use nexuscompile::unit_socket_protocol::{
@@ -234,7 +234,7 @@ fn try_remote(
                 plan_hash,
                 plan_bytes.len() as u64,
                 manifest.toolchain_id.clone(),
-                manifest.target.clone(),
+                unit_target(&invocation.args, &invocation.env),
             )?;
             client.put_plan(unit, &plan_bytes)?;
 

@@ -21,7 +21,7 @@ mod local_remote {
     use crate::compile::unit_cache::UnitCache;
     use crate::compile::executor;
     use crate::compile::hash::{hash_bytes, hash_file};
-    use crate::compile::unit::collect_unit;
+    use crate::compile::unit::{collect_unit, unit_target};
     use crate::compile_protocol::{LeaseId, ArtifactRef, UnitHash};
     use crate::config::ServiceConfig;
     use crate::pool::{Consumer, Provider};
@@ -81,7 +81,7 @@ mod local_remote {
             plan_len,
             root.join("work"),
             manifest.toolchain_id.clone(),
-            manifest.target.clone(),
+            unit_target(&args, &env),
         )
         .unwrap();
         (root, cache, job)
@@ -261,7 +261,7 @@ mod local_remote {
             plan_len,
             root.join("unit"),
             manifest.toolchain_id.clone(),
-            manifest.target.clone(),
+            unit_target(&args, &env),
         )
         .unwrap();
 

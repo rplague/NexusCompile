@@ -427,7 +427,7 @@ mod tests {
             slots: 1,
             plan_hash: plan_hash,
             toolchain_id: manifest.toolchain_id.clone(),
-            target: manifest.target.clone(),
+            target: crate::compile::unit::unit_target(&args, &env),
         });
         let response = decode_response(&handle_app_payload(&request, &context).unwrap());
         let lease_id = match response.body {
@@ -485,7 +485,7 @@ mod tests {
             slots: 1,
             plan_hash: plan_hash,
             toolchain_id: manifest.toolchain_id.clone(),
-            target: manifest.target.clone(),
+            target: crate::compile::unit::unit_target(&args, &env),
         });
         let response = decode_response(&handle_app_payload(&request, &context).unwrap());
         let lease_id = match response.body {

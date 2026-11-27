@@ -46,6 +46,7 @@ pub fn execute_job(
     };
 
     let started = Instant::now();
+    let crate_name = args::value(&invocation.args, "--crate-name").unwrap_or_default();
     let topic = match source {
         JobSource::Local => "本地编译",
         JobSource::Provider => "远端编译",
@@ -53,10 +54,7 @@ pub fn execute_job(
     LogStruct::new(
         LogLevel::Debug,
         topic,
-        format!(
-            "unit={digest_prefix}, crate={}",
-            args::value(&invocation.args, "--crate-name").unwrap_or_default()
-        ),
+        format!("unit={digest_prefix}, crate={crate_name}"),
     )
     .emit();
 
@@ -83,7 +81,7 @@ pub fn execute_job(
         log_compile_failure(
             source.as_str(),
             &hex_hash(&job.unit.0),
-            &prepared_job.unit.crate_name,
+            &crate_name,
             rustc,
             &invocation.cwd.to_string_lossy(),
             exit_code,

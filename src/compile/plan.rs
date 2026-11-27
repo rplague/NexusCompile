@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::compile::hash::{hash_file, hex_hash};
-use crate::compile::unit::{Unit, read_unit_marker};
+use crate::compile::unit::{InputSource, Unit};
 use crate::compile::unit_cache::UnitCache;
 use crate::compile::{JobError, JobRequirements, ToolchainRequirement, review_unit};
 use crate::compile_protocol::{Hash32, UnitHash};
@@ -113,11 +113,12 @@ pub fn build_plan(
             return Err(format!("unknown input path {}", input.path));
         };
 
-        if input.path.starts_with("extern/") || input.path.starts_with("deps/dependency/") {
-            let unit = read_unit_marker(&real)
-                .ok_or_else(|| format!("unit_missing: {} for {}", real.display(), input.path))?;
-            sources.push(Source::Artifact { unit });
-            continue;
+        match &input.source {
+            InputSource::Artifact { unit } => {
+                sources.push(Source::Artifact { unit: *unit });
+                continue;
+            }
+            InputSource::Bytes { .. } => {}
         }
 
         let data = fs::read(&real).map_err(|e| format!("read {}: {e}", real.display()))?;
@@ -151,7 +152,7 @@ pub fn materialize_plan(plan: &Plan, cache: &UnitCache, root: &Path) -> io::Resu
         match source {
             Source::Bytes(data) => {
                 fs::write(&target, data)?;
-                set_mode(&target, input.mode)?;
+                set_mode(&target, 0o644)?;
             }
             Source::Artifact { unit } => {
                 let name = relative
@@ -275,8 +276,12 @@ impl UnitJob {
         if UnitHash(digest) != self.unit {
             return Err(JobError::new("manifest_error", "manifest digest mismatch"));
         }
-        review_unit(&plan.unit, self.plan_hash)
-            .map_err(|error| JobError::new(error.code, error.message))?;
+        review_unit(
+            &plan.unit,
+            self.plan_hash,
+            &self.requirements.toolchain.target,
+        )
+        .map_err(|error| JobError::new(error.code, error.message))?;
 
         let work_out = self.work_dir.join("out");
         let work_extern = self.work_dir.join("extern");
@@ -506,18 +511,13 @@ fn add_extern(cwd: &Path, value: &str, result: &mut HashMap<String, PathBuf>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::compile::unit::Input;
+    use crate::compile::unit::{Input, InputSource};
     use crate::test_support::TempDir;
 
     fn manifest() -> Unit {
         Unit {
             toolchain_id: "test-toolchain".into(),
-            target: String::new(),
-            profile: String::new(),
             cwd: "<TARGET>/pkg".into(),
-            crate_name: "demo".into(),
-            crate_type: "lib".into(),
-            edition: Some("2021".into()),
             args: vec![
                 "--crate-name".into(),
                 "demo".into(),
@@ -530,7 +530,6 @@ mod tests {
             ],
             env: std::collections::BTreeMap::from([("CARGO_INCREMENTAL".into(), "0".into())]),
             inputs: Vec::new(),
-            incremental: false,
         }
     }
 
@@ -538,7 +537,9 @@ mod tests {
         let mut unit = manifest();
         unit.inputs = vec![Input {
             path: path.into(),
-            mode: 0o644,
+            source: InputSource::Bytes {
+                digest: Hash32([0; 32]),
+            },
         }];
         Plan {
             unit,
@@ -573,15 +574,21 @@ mod tests {
         unit.inputs = vec![
             Input {
                 path: "pkg/src/lib.rs".into(),
-                mode: 0o644,
+                source: InputSource::Bytes {
+                    digest: Hash32([0; 32]),
+                },
             },
             Input {
                 path: "pkg/src/a.rs".into(),
-                mode: 0o644,
+                source: InputSource::Bytes {
+                    digest: Hash32([0; 32]),
+                },
             },
             Input {
                 path: "extern/libdep.rlib".into(),
-                mode: 0o644,
+                source: InputSource::Artifact {
+                    unit: UnitHash(Hash32([3; 32])),
+                },
             },
         ];
         let env = HashMap::from([
@@ -648,7 +655,7 @@ mod tests {
         let mut plan = plan("pkg/src/lib.rs");
         plan.unit.inputs.push(Input {
             path: "extern/libdep.rlib".into(),
-            mode: 0o644,
+            source: InputSource::Artifact { unit: dep },
         });
         plan.sources.push(Source::Artifact { unit: dep });
 
@@ -667,7 +674,9 @@ mod tests {
         let mut plan = plan("pkg/src/lib.rs");
         plan.unit.inputs.push(Input {
             path: "extern/libdep.rlib".into(),
-            mode: 0o644,
+            source: InputSource::Artifact {
+                unit: UnitHash(Hash32([8; 32])),
+            },
         });
         plan.sources.push(Source::Artifact {
             unit: UnitHash(Hash32([8; 32])),

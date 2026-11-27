@@ -1,6 +1,6 @@
 [package]
 name = "NexusCompile"
-version = "0.2.2-11276"
+version = "0.2.2-11277"
 edition = "2024"
 
 [lib]

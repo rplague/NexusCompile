@@ -16,7 +16,6 @@ use crate::compile::hash::hash_bytes;
 use crate::compile::unitspec;
 use crate::compile_protocol::{Hash32, UnitHash};
 use crate::util::args;
-use crate::util::fs::file_mode;
 use crate::util::path::resolve_path;
 
 #[derive(Debug, Clone)]
@@ -57,33 +56,68 @@ impl fmt::Display for ManifestError {
 impl std::error::Error for ManifestError {}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum InputSource {
+    /// Bytes travel with the plan; the digest covers what the compiler reads.
+    Bytes { digest: Hash32 },
+    /// The provider resolves this artifact from its own cache by unit identity.
+    Artifact { unit: UnitHash },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Input {
     pub path: String,
-    pub mode: u32,
+    pub source: InputSource,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Unit {
     pub toolchain_id: String,
-    pub target: String,
-    pub profile: String,
     pub cwd: String,
-    pub crate_name: String,
-    pub crate_type: String,
-    pub edition: Option<String>,
     pub args: Vec<String>,
     pub env: BTreeMap<String, String>,
     pub inputs: Vec<Input>,
-    pub incremental: bool,
 }
 
 impl Unit {
     pub fn hash(&self) -> Result<Hash32, ManifestError> {
+        let env = self
+            .env
+            .iter()
+            .filter(|(key, _)| hashed_env(key))
+            .map(|(key, value)| (key.as_str(), value.as_str()))
+            .collect();
+        let preimage = HashInput {
+            toolchain_id: &self.toolchain_id,
+            cwd: &self.cwd,
+            args: &self.args,
+            env,
+            inputs: &self.inputs,
+        };
         let mut bytes = Vec::new();
-        ciborium::ser::into_writer(self, &mut bytes)
+        ciborium::ser::into_writer(&preimage, &mut bytes)
             .map_err(|e| ManifestError::new(format!("encode manifest: {e}")))?;
         Ok(hash_bytes(&bytes))
     }
+}
+
+/// The part of [`Unit`] that determines the artifact.
+#[derive(Serialize)]
+struct HashInput<'a> {
+    toolchain_id: &'a str,
+    cwd: &'a str,
+    args: &'a [String],
+    env: BTreeMap<&'a str, &'a str>,
+    inputs: &'a [Input],
+}
+
+/// Environment the compiler or `env!()` can observe.
+fn hashed_env(key: &str) -> bool {
+    key.starts_with("CARGO_")
+        || key.starts_with("RUST")
+        || matches!(
+            key,
+            "TARGET" | "HOST" | "PROFILE" | "OPT_LEVEL" | "DEBUG" | "NUM_JOBS"
+        )
 }
 
 pub fn collect_unit(
@@ -100,15 +134,7 @@ pub fn collect_unit(
         .or_else(|| env.get("OUT_DIR").cloned())
         .ok_or_else(|| ManifestError::new("missing --out-dir / OUT_DIR"))?;
     let out_dir = resolve_path(cwd, &out_dir);
-    let target = env
-        .get("TARGET")
-        .cloned()
-        .or_else(|| args::value(args, "--target"))
-        .unwrap_or_default();
-    let profile = env.get("PROFILE").cloned().unwrap_or_default();
-    let crate_name = args::value(args, "--crate-name").unwrap_or_else(|| "unknown".into());
-    let crate_type = args::value(args, "--crate-type").unwrap_or_default();
-    let edition = args::value(args, "--edition");
+    let target = unit_target(args, env);
 
     let toolchain_id = toolchain_id(rustc, &target)?;
     let native_out_dir = env.get("OUT_DIR").map(|value| resolve_path(cwd, value));
@@ -126,17 +152,19 @@ pub fn collect_unit(
 
     Ok(Unit {
         toolchain_id,
-        target,
-        profile,
         cwd: canonical_cwd,
-        crate_name: crate_name.clone(),
-        crate_type,
-        edition,
         args: canonical_args,
         env: canonical_env,
         inputs,
-        incremental: false,
     })
+}
+
+/// The target triple cargo is building for, if it is not the host.
+pub fn unit_target(args: &[String], env: &HashMap<String, String>) -> String {
+    env.get("TARGET")
+        .cloned()
+        .or_else(|| args::value(args, "--target"))
+        .unwrap_or_default()
 }
 
 fn collect_inputs(
@@ -431,13 +459,21 @@ fn add_input(
     if inputs.contains_key(logical) {
         return Ok(());
     }
-    let (hash, size) = hash_file(path)?;
-    scan_log("manifest", path, logical, &hash, size);
+    let source = if logical.starts_with("extern/") || logical.starts_with("deps/dependency/") {
+        let unit = read_unit_marker(path).ok_or_else(|| {
+            ManifestError::new(format!("missing unit marker: {}", path.display()))
+        })?;
+        InputSource::Artifact { unit }
+    } else {
+        let (digest, size) = hash_file(path)?;
+        scan_log("manifest", path, logical, &digest, size);
+        InputSource::Bytes { digest }
+    };
     inputs.insert(
         logical.to_string(),
         Input {
             path: logical.to_string(),
-            mode: file_mode(path),
+            source,
         },
     );
     Ok(())
@@ -732,17 +768,29 @@ mod tests {
     }
 
     #[test]
-    fn add_input_records_path_and_mode() {
-        let root = TempDir::new("input-record");
-        let artifact = root.join("libfoo.rlib");
-        let logical = "extern/libfoo.rlib";
-        fs::write(&artifact, b"one").unwrap();
+    fn add_input_classifies_source_kind() {
+        let root = TempDir::new("input-kind");
+        let bytes = root.join("libdata.rlib");
+        let artifact = root.join("libdep.rlib");
+        fs::write(&bytes, b"one").unwrap();
+        fs::write(&artifact, b"two").unwrap();
+        fs::write(format!("{}.nexus", artifact.display()), "03".repeat(32)).unwrap();
 
         let mut inputs = BTreeMap::new();
-        add_input(&artifact, logical, &mut inputs).unwrap();
-        let input = inputs.get(logical).unwrap();
-        assert_eq!(input.path, logical);
-        assert_eq!(input.mode, file_mode(&artifact));
+        add_input(&bytes, "deps/unknown/libdata.rlib", &mut inputs).unwrap();
+        add_input(&artifact, "extern/libdep.rlib", &mut inputs).unwrap();
+
+        let (digest, _) = hash_file(&bytes).unwrap();
+        assert_eq!(
+            inputs["deps/unknown/libdata.rlib"].source,
+            InputSource::Bytes { digest }
+        );
+        assert_eq!(
+            inputs["extern/libdep.rlib"].source,
+            InputSource::Artifact {
+                unit: UnitHash(Hash32([3; 32]))
+            }
+        );
     }
 
     fn base_env(root: &Path, out: &Path) -> HashMap<String, String> {
@@ -767,6 +815,11 @@ mod tests {
             fs::create_dir_all(root.join("src")).unwrap();
             fs::write(&crate_root, "pub fn demo() {}").unwrap();
         }
+        fs::write(
+            format!("{}.nexus", extern_path.display()),
+            "00".repeat(32),
+        )
+        .unwrap();
         let mut args = vec![
             "--crate-name".into(),
             "demo".into(),
@@ -821,7 +874,6 @@ mod tests {
         assert!(paths.contains(&"extern/libdep.rlib"));
         assert!(!paths.iter().any(|path| path.contains("target/ignored")));
         assert!(!paths.iter().any(|path| path.contains(".git/ignored")));
-        assert!(!manifest.incremental);
 
         let args = manifest.args.join(" ");
         assert!(args.contains("<OUT>"));
@@ -859,10 +911,7 @@ mod tests {
         let first = manifest.hash().unwrap();
         fs::write(root.join("src/target/apple.rs"), "pub fn apple2() {}").unwrap();
         let second = collect(&root, &out, &extern_path).hash().unwrap();
-        assert_eq!(
-            first, second,
-            "unit identity covers input paths and modes, not source bytes"
-        );
+        assert_ne!(first, second, "source bytes are part of the unit identity");
     }
 
     #[test]

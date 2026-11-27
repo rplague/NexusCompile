@@ -955,16 +955,10 @@ mod tests {
     fn fixture_manifest() -> Unit {
         Unit {
             toolchain_id: "test".into(),
-            target: String::new(),
-            profile: String::new(),
             cwd: "<MANIFEST>".into(),
-            crate_name: "demo".into(),
-            crate_type: "lib".into(),
-            edition: Some("2021".into()),
             args: Vec::new(),
             env: BTreeMap::new(),
             inputs: Vec::new(),
-            incremental: false,
         }
     }
 
@@ -981,9 +975,9 @@ mod tests {
         unit.inputs = units
             .iter()
             .enumerate()
-            .map(|(index, _)| crate::compile::unit::Input {
+            .map(|(index, unit)| crate::compile::unit::Input {
                 path: format!("extern/libdep{index}.rlib"),
-                mode: 0o644,
+                source: crate::compile::unit::InputSource::Artifact { unit: *unit },
             })
             .collect();
         Plan {
