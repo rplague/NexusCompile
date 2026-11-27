@@ -628,15 +628,31 @@ impl<'a> Walker<'a> {
         let file = syn::parse_file(&source)
             .map_err(|error| UnitError::Parse(format!("parse {}: {error}", real.display())))?;
 
-        self.add(&real);
-        self.stack.push(real.clone());
-        self.scan_items(&file.items, &real, state)?;
+        self.scan_parsed(&real, &file, state)
+    }
+
+    /// Record one parsed file and everything it pulls in.
+    ///
+    /// rustc treats a file reached through `mod` and a file reached through
+    /// `include!` the same way: it parses it, expands its items, and then
+    /// expands every macro in it (`expand_include` in
+    /// `rustc_builtin_macros/src/source_util.rs`). One routine for both keeps
+    /// that rule in one place.
+    fn scan_parsed(
+        &mut self,
+        real: &Path,
+        file: &syn::File,
+        state: &ModState,
+    ) -> Result<(), UnitError> {
+        self.add(real);
+        self.stack.push(real.to_path_buf());
+        self.scan_items(&file.items, real, state)?;
         {
             let mut visitor = IncludeVisitor {
                 walker: self,
-                containing: real.clone(),
+                containing: real.to_path_buf(),
             };
-            visitor.visit_file(&file);
+            visitor.visit_file(file);
         }
         self.stack.pop();
         Ok(())
@@ -821,9 +837,22 @@ impl<'a> Walker<'a> {
         let Ok(source) = fs::read_to_string(&real) else {
             return Ok(());
         };
-        let Ok(file) = syn::parse_file(&source) else {
-            // An expression-position include; it declares no modules.
-            return Ok(());
+        let file = match syn::parse_file(&source) {
+            Ok(file) => file,
+            Err(_) => {
+                // `include!` also works in expression position, where rustc
+                // parses the file as an expression. Its macros are expanded
+                // all the same, so they are inputs too.
+                let Ok(expr) = syn::parse_str::<syn::Expr>(&source) else {
+                    return Ok(());
+                };
+                let mut visitor = IncludeVisitor {
+                    walker: self,
+                    containing: real.clone(),
+                };
+                visitor.visit_expr(&expr);
+                return Ok(());
+            }
         };
         let state = ModState {
             dir_path: real
@@ -838,10 +867,7 @@ impl<'a> Walker<'a> {
             cycle.push(real);
             return Err(UnitError::Circular(cycle));
         }
-        self.stack.push(real.clone());
-        self.scan_items(&file.items, &real, &state)?;
-        self.stack.pop();
-        Ok(())
+        self.scan_parsed(&real, &file, &state)
     }
 }
 
@@ -1203,6 +1229,47 @@ include!(opaque!());
             unresolved[0],
             Unresolved::NonLiteralInclude { .. }
         ));
+    }
+
+    #[test]
+    fn include_of_file_scans_macros_in_function_bodies() {
+        let dir = TempDir::new("include-macros");
+        let root = dir.write(
+            "src/lib.rs",
+            r#"
+include!("lang.rs");
+pub fn expr() -> usize { include!("expr.rs") }
+"#,
+        );
+        dir.write(
+            "src/lang.rs",
+            r#"
+pub struct Lang;
+impl Lang {
+    pub fn root(self) -> &'static [u8] { include_bytes!("../tries/af.bin") }
+}
+"#,
+        );
+        // Not parseable as items, so this exercises the expression branch.
+        dir.write("src/expr.rs", r#"include_str!("../tries/af.txt").len()"#);
+        fs::create_dir_all(dir.path.join("tries")).unwrap();
+        fs::write(dir.path.join("tries/af.bin"), b"trie").unwrap();
+        dir.write("tries/af.txt", "text");
+
+        let (files, unresolved) = walk_unit(&args_for(root), &dir.layout(), &empty_env()).unwrap();
+        let logical: Vec<&str> = files.iter().map(|file| file.logical.as_str()).collect();
+
+        assert_eq!(
+            logical,
+            vec![
+                "pkg/src/expr.rs",
+                "pkg/src/lang.rs",
+                "pkg/src/lib.rs",
+                "pkg/tries/af.bin",
+                "pkg/tries/af.txt",
+            ]
+        );
+        assert!(unresolved.is_empty());
     }
 
     #[test]

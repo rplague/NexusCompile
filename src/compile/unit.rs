@@ -266,13 +266,16 @@ fn artifact_hash(file: &Path) -> Option<ArtifactHash> {
     decode_hash(suffix.as_bytes())
 }
 
-/// Preference when one crate ships several files: a proc-macro object first,
-/// then the rlib (metadata plus code), then the metadata-only artifact.
+/// Preference when one crate ships several files, mirroring the candidate
+/// order of rustc's `CrateLocator::find_library_crate` (rlib, rmeta, then a
+/// dylib). Cargo emits `.rlib` + `.rmeta` for a normal crate and only `.so`
+/// for a proc macro, so the common cases are unchanged.
 fn artifact_rank(file: &Path) -> u8 {
     match file.extension().and_then(|value| value.to_str()) {
-        Some("so") => 0,
-        Some("rlib") => 1,
-        _ => 2,
+        Some("rlib") => 0,
+        Some("rmeta") => 1,
+        Some("so") => 2,
+        _ => 3,
     }
 }
 
