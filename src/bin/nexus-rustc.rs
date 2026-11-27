@@ -12,7 +12,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
-use nexuscompile::compile::plan::{build_plan, encode_plan};
+use nexuscompile::compile::plan::{InputRoots, build_plan, encode_plan};
+use nexuscompile::compile::dep_info;
 use nexuscompile::compile::hash::hash_bytes;
 use nexuscompile::compile::unit::{Unit, collect_unit, unit_target};
 use nexuscompile::compile::{ReviewError, review_invocation};
@@ -172,8 +173,7 @@ fn cached_outcome(invocation: &Invocation, manifest: &Unit) -> Option<RustcOutco
     let SocketResponseBody::Hit { artifacts } = client.lookup(unit).ok()? else {
         return None;
     };
-    client.fetch_artifacts(unit, &artifacts, &out_dir).ok()?;
-    let _ = client.ack(unit);
+    deliver_artifacts(&mut client, unit, &artifacts, &out_dir, invocation, manifest).ok()?;
     Some(RustcOutcome::success())
 }
 
@@ -220,8 +220,7 @@ fn try_remote(
 
     match client.lookup(unit)? {
         SocketResponseBody::Hit { artifacts } => {
-            client.fetch_artifacts(unit, &artifacts, &out_dir)?;
-            let _ = client.ack(unit);
+            deliver_artifacts(&mut client, unit, &artifacts, &out_dir, invocation, &manifest)?;
             Ok(RustcOutcome::success())
         }
         SocketResponseBody::Miss => {
@@ -240,8 +239,14 @@ fn try_remote(
 
             match client.ready(unit)? {
                 SocketResponseBody::Done { artifacts } => {
-                    client.fetch_artifacts(unit, &artifacts, &out_dir)?;
-                    let _ = client.ack(unit);
+                    deliver_artifacts(
+                        &mut client,
+                        unit,
+                        &artifacts,
+                        &out_dir,
+                        invocation,
+                        &manifest,
+                    )?;
                     Ok(RustcOutcome::success())
                 }
                 SocketResponseBody::Failed {
@@ -410,6 +415,10 @@ impl<S: Read + Write> UnitSocketClient<S> {
     ) -> Result<(), WrapperError> {
         let mut stager = ArtifactStager::new(out_dir, unit)?;
         for artifact in artifacts {
+            // dep-info is rebuilt locally from this machine's paths.
+            if artifact.path.ends_with(".d") {
+                continue;
+            }
             let data = self.fetch_artifact(unit, artifact)?;
             stager.stage(artifact, data)?;
         }
@@ -454,6 +463,46 @@ impl<S: Read + Write> UnitSocketClient<S> {
         }
         Ok(data)
     }
+}
+
+/// Hand cached artifacts to `out_dir`, then rebuild the dep-info locally.
+fn deliver_artifacts(
+    client: &mut UnitSocketClient<UnixStream>,
+    unit: UnitHash,
+    artifacts: &[ArtifactRef],
+    out_dir: &Path,
+    invocation: &Invocation,
+    manifest: &Unit,
+) -> Result<(), WrapperError> {
+    client.fetch_artifacts(unit, artifacts, out_dir)?;
+    let _ = client.ack(unit);
+    if let Err(error) = write_dep_info(invocation, manifest, out_dir) {
+        eprintln!("nexus-rustc: dep-info: {error}");
+    }
+    Ok(())
+}
+
+/// Write `<out-dir>/<crate><suffix>.d` with this machine's paths.
+fn write_dep_info(
+    invocation: &Invocation,
+    manifest: &Unit,
+    out_dir: &Path,
+) -> Result<(), String> {
+    let emit = args::value(&invocation.args, "--emit").unwrap_or_default();
+    if !emit.split(',').any(|kind| kind.trim() == "dep-info") {
+        return Ok(());
+    }
+    let crate_name = args::value(&invocation.args, "--crate-name")
+        .ok_or_else(|| "missing --crate-name".to_string())?;
+    let suffix = extra_filename(&invocation.args).unwrap_or_default();
+    let proc_macro = args::value(&invocation.args, "--crate-type")
+        .map(|value| value.split(',').any(|kind| kind.trim() == "proc-macro"))
+        .unwrap_or(false);
+    let cwd = env::current_dir().map_err(|error| error.to_string())?;
+    let roots = InputRoots::discover(&cwd, &invocation.args, &invocation.env)?;
+    let bytes = dep_info::render(&roots, manifest, &crate_name, &suffix, out_dir, proc_macro)?;
+    fs::write(out_dir.join(format!("{crate_name}{suffix}.d")), bytes)
+        .map_err(|error| error.to_string())
 }
 
 struct ArtifactStager {

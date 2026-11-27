@@ -45,6 +45,93 @@ pub fn decode_plan(bytes: &[u8]) -> Result<Plan, String> {
     ciborium::de::from_reader(bytes).map_err(|e| format!("decode unit plan: {e}"))
 }
 
+/// Where this machine keeps the files a unit reads.
+pub struct InputRoots {
+    manifest_dir: PathBuf,
+    out_dir: PathBuf,
+    cwd: PathBuf,
+    externs: HashMap<String, PathBuf>,
+    deps: Vec<(String, PathBuf)>,
+    source: Option<PathBuf>,
+}
+
+impl InputRoots {
+    /// Discover the roots used by one rustc invocation.
+    pub fn discover(
+        cwd: &Path,
+        args: &[String],
+        env: &HashMap<String, String>,
+    ) -> Result<Self, String> {
+        let manifest_dir = env
+            .get("CARGO_MANIFEST_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| cwd.to_path_buf());
+        let out_dir = env
+            .get("OUT_DIR")
+            .cloned()
+            .or_else(|| args::value(args, "--out-dir"))
+            .ok_or_else(|| "missing --out-dir / OUT_DIR".to_string())?;
+        let source = args
+            .iter()
+            .rev()
+            .find(|arg| !arg.starts_with('-') && resolve_path(cwd, arg).is_file())
+            .map(|arg| resolve_path(cwd, arg));
+        Ok(Self {
+            manifest_dir,
+            out_dir: resolve_path(cwd, &out_dir),
+            cwd: cwd.to_path_buf(),
+            externs: extern_paths(cwd, args),
+            deps: link_paths(cwd, args),
+            source,
+        })
+    }
+
+    /// Map a plan-relative input path to the file on this machine.
+    pub fn resolve(&self, path: &str) -> Result<PathBuf, String> {
+        if let Some(rest) = path.strip_prefix("pkg/") {
+            Ok(self.manifest_dir.join(rest))
+        } else if let Some(rest) = path.strip_prefix("out/") {
+            Ok(self.out_dir.join(rest))
+        } else if let Some(rest) = path.strip_prefix("unit/") {
+            Ok(self.cwd.join(rest))
+        } else if let Some(rest) = path.strip_prefix("deps/") {
+            let (kind, name) = rest
+                .split_once('/')
+                .ok_or_else(|| format!("invalid dependency path {path}"))?;
+            self.deps
+                .iter()
+                .filter(|(dep_kind, _)| dep_kind == kind)
+                .map(|(_, dir)| dir.join(name))
+                .find(|candidate| candidate.is_file())
+                .ok_or_else(|| format!("missing dependency path {kind}/{name}"))
+        } else if let Some(name) = path.strip_prefix("extern/") {
+            self.externs
+                .values()
+                .find(|candidate| {
+                    candidate
+                        .file_name()
+                        .map(|file| file.to_string_lossy() == name)
+                        .unwrap_or(false)
+                })
+                .cloned()
+                .ok_or_else(|| format!("missing extern {name}"))
+        } else if let Some(name) = path.strip_prefix("source/") {
+            self.source
+                .as_ref()
+                .filter(|candidate| {
+                    candidate
+                        .file_name()
+                        .map(|file| file.to_string_lossy() == name)
+                        .unwrap_or(false)
+                })
+                .cloned()
+                .ok_or_else(|| format!("missing source {name}"))
+        } else {
+            Err(format!("unknown input path {path}"))
+        }
+    }
+}
+
 /// Describe one unit's inputs: where each input's bytes come from.
 pub fn build_plan(
     cwd: &Path,
@@ -52,66 +139,13 @@ pub fn build_plan(
     env: &HashMap<String, String>,
     manifest: &Unit,
 ) -> Result<Plan, String> {
-    let manifest_dir = env
-        .get("CARGO_MANIFEST_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| cwd.to_path_buf());
-    let out_dir = env
-        .get("OUT_DIR")
-        .cloned()
-        .or_else(|| args::value(args, "--out-dir"))
-        .ok_or_else(|| "missing --out-dir / OUT_DIR".to_string())?;
-    let out_dir = resolve_path(cwd, &out_dir);
-
-    let externs = extern_paths(cwd, args);
-    let deps = link_paths(cwd, args);
-    let source = args
-        .iter()
-        .rev()
-        .find(|arg| !arg.starts_with('-') && resolve_path(cwd, arg).is_file())
-        .map(|arg| resolve_path(cwd, arg));
-
+    let roots = InputRoots::discover(cwd, args, env)?;
     let mut sources = Vec::with_capacity(manifest.inputs.len());
 
     for input in &manifest.inputs {
-        let real = if let Some(rest) = input.path.strip_prefix("pkg/") {
-            manifest_dir.join(rest)
-        } else if let Some(rest) = input.path.strip_prefix("out/") {
-            out_dir.join(rest)
-        } else if let Some(rest) = input.path.strip_prefix("unit/") {
-            cwd.join(rest)
-        } else if let Some(rest) = input.path.strip_prefix("deps/") {
-            let (kind, name) = rest
-                .split_once('/')
-                .ok_or_else(|| format!("invalid dependency path {}", input.path))?;
-            deps.iter()
-                .filter(|(dep_kind, _)| dep_kind == kind)
-                .map(|(_, path)| path.join(name))
-                .find(|path| path.is_file())
-                .ok_or_else(|| format!("missing dependency path {kind}/{name}"))?
-        } else if let Some(name) = input.path.strip_prefix("extern/") {
-            externs
-                .values()
-                .find(|path| {
-                    path.file_name()
-                        .map(|file| file.to_string_lossy() == name)
-                        .unwrap_or(false)
-                })
-                .cloned()
-                .ok_or_else(|| format!("missing extern {name}"))?
-        } else if let Some(name) = input.path.strip_prefix("source/") {
-            source
-                .as_ref()
-                .filter(|path| {
-                    path.file_name()
-                        .map(|file| file.to_string_lossy() == name)
-                        .unwrap_or(false)
-                })
-                .cloned()
-                .ok_or_else(|| format!("missing source {name}"))?
-        } else {
-            return Err(format!("unknown input path {}", input.path));
-        };
+        // Resolve before the kind match: an artifact input whose file vanished
+        // must still fail with "missing extern", as it does today.
+        let real = roots.resolve(&input.path)?;
 
         match &input.source {
             InputSource::Artifact { unit } => {

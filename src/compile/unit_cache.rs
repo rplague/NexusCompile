@@ -21,12 +21,10 @@ use crate::util::fs::file_mode;
 use crate::util::path::{safe_join, safe_relative};
 
 pub const UNIT_TTL: Duration = Duration::from_secs(24 * 60 * 60);
-pub const CACHE_SCHEMA: u16 = 3;
 
 /// Persisted form of one cache entry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UnitRecord {
-    pub schema: u16,
     pub unit: UnitHash,
     pub artifacts: Vec<ArtifactRef>,
 }
@@ -88,10 +86,6 @@ impl UnitCache {
                     continue;
                 }
             };
-            if record.schema != CACHE_SCHEMA {
-                let _ = fs::remove_file(&path);
-                continue;
-            }
             if path.file_stem().and_then(|name| name.to_str())
                 != Some(hex_hash(&record.unit.0).as_str())
             {
@@ -228,7 +222,6 @@ impl UnitCache {
         write_record(
             &self.root,
             &UnitRecord {
-                schema: CACHE_SCHEMA,
                 unit,
                 artifacts: artifacts.clone(),
             },
@@ -294,7 +287,6 @@ impl UnitCache {
             }
 
             UnitRecord {
-                schema: CACHE_SCHEMA,
                 unit,
                 artifacts: inner
                     .units
@@ -325,6 +317,10 @@ impl UnitCache {
                 .to_string_lossy()
                 .replace('\\', "/");
             if safe_relative(&relative).is_none() {
+                continue;
+            }
+            // dep-info names absolute paths; the consumer rebuilds it locally.
+            if path.extension().and_then(|ext| ext.to_str()) == Some("d") {
                 continue;
             }
             let stored = self.store.store_file(unit, &relative, path)?;
@@ -439,6 +435,22 @@ mod tests {
         cache.store_unit(unit, artifacts).unwrap();
         fs::remove_dir_all(staging).unwrap();
         unit
+    }
+
+    #[test]
+    fn collect_artifacts_skips_dep_info() {
+        let root = TempDir::new("unit-cache-dep-info");
+        let cache = cache(&root, 10 * 1024 * 1024);
+        let unit = UnitHash(Hash32([9; 32]));
+        let workspace = crate::workspace::Workspace::new(cache.root());
+        let staging = workspace.staging_dir(&unit).unwrap();
+        fs::write(staging.join("libdemo-abc.rlib"), b"rlib").unwrap();
+        fs::write(staging.join("libdemo-abc.d"), b"libdemo-abc.d: pkg/src/lib.rs").unwrap();
+
+        let artifacts = cache.collect_artifacts(&unit, &staging).unwrap();
+
+        assert_eq!(artifacts.len(), 1);
+        assert_eq!(artifacts[0].path, "libdemo-abc.rlib");
     }
 
     #[test]

@@ -5,6 +5,7 @@ pub mod executor;
 pub mod hash;
 pub mod unit;
 pub mod unitspec;
+pub mod dep_info;
 
 use std::fmt;
 

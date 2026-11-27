@@ -5,8 +5,6 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::Instant;
 
-use walkdir::WalkDir;
-
 use crate::compile::plan::UnitJob;
 use crate::compile::unit_cache::UnitCache;
 use crate::compile::hash::hex_hash;
@@ -107,11 +105,6 @@ pub fn execute_job(
         });
     }
 
-    if let Err(error) = rewrite_dep_info_files(&staging_out, &invocation.out_dir) {
-        let _ = fs::remove_dir_all(&staging);
-        return Err(JobError::new("artifact_error", error.to_string()));
-    }
-
     let artifacts = match cache.collect_artifacts(&job.unit, &staging_out) {
         Ok(artifacts) if !artifacts.is_empty() => artifacts,
         Ok(_) => {
@@ -177,33 +170,6 @@ fn rewrite_out_dir(args: &[String], staging_out: &Path) -> Option<Vec<String>> {
         index += 1;
     }
     found.then_some(result)
-}
-
-fn rewrite_dep_info_files(staging_out: &Path, out_dir: &Path) -> std::io::Result<()> {
-    let staging = staging_out.to_string_lossy().into_owned();
-    let real = out_dir.to_string_lossy().into_owned();
-    if staging == real {
-        return Ok(());
-    }
-
-    for entry in WalkDir::new(staging_out).follow_links(false) {
-        let entry = entry.map_err(std::io::Error::other)?;
-        if !entry.file_type().is_file()
-            || entry.path().extension().and_then(|ext| ext.to_str()) != Some("d")
-        {
-            continue;
-        }
-        let bytes = fs::read(entry.path())?;
-        if !bytes
-            .windows(staging.len())
-            .any(|window| window == staging.as_bytes())
-        {
-            continue;
-        }
-        let text = String::from_utf8_lossy(&bytes).replace(&staging, &real);
-        fs::write(entry.path(), text)?;
-    }
-    Ok(())
 }
 
 #[cfg(test)]
