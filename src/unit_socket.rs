@@ -123,7 +123,12 @@ fn handle_stream(
     let mut session: Option<Session> = None;
 
     loop {
-        let request: SocketRequest = unit_socket_protocol::read_message(&mut stream)?;
+        let request: SocketRequest = match unit_socket_protocol::read_message_opt(&mut stream)? {
+            Some(request) => request,
+            // The wrapper closes the socket once its last exchange is done;
+            // EOF at a frame boundary ends the session, it is not a failure.
+            None => return Ok(()),
+        };
         if request.v != UNIT_SOCKET_PROTOCOL_VERSION {
             unit_socket_protocol::write_message(
                 &mut stream,

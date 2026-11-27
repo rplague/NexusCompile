@@ -144,20 +144,77 @@ pub fn write_message<W: Write, T: Serialize>(writer: &mut W, value: &T) -> io::R
     writer.flush()
 }
 
-pub fn read_message<R: Read, T: DeserializeOwned>(reader: &mut R) -> io::Result<T> {
+/// Read the four-byte length prefix, or `None` when the peer closed the
+/// stream at a frame boundary. A prefix that stops half-way is a truncated
+/// message, not a closed stream.
+fn read_frame_len<R: Read>(reader: &mut R) -> io::Result<Option<u32>> {
     let mut len_buf = [0u8; 4];
-    reader.read_exact(&mut len_buf)?;
-    let len = u32::from_be_bytes(len_buf) as usize;
+    let mut filled = 0;
+    while filled < len_buf.len() {
+        match reader.read(&mut len_buf[filled..]) {
+            Ok(0) if filled == 0 => return Ok(None),
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    format!("truncated frame header: {filled} of 4 bytes"),
+                ));
+            }
+            Ok(read) => filled += read,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(Some(u32::from_be_bytes(len_buf)))
+}
+
+/// Read exactly `len` body bytes. Stopping early means the peer died in the
+/// middle of a message, which is an error and not a closed stream.
+fn read_frame_body<R: Read>(reader: &mut R, len: usize) -> io::Result<Vec<u8>> {
+    let mut body = vec![0u8; len];
+    let mut filled = 0;
+    while filled < len {
+        match reader.read(&mut body[filled..]) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    format!("truncated frame body: {filled} of {len} bytes"),
+                ));
+            }
+            Ok(read) => filled += read,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(body)
+}
+
+/// Read one frame, or `None` when the peer closed the stream before the next
+/// frame started.
+pub fn read_message_opt<R: Read, T: DeserializeOwned>(reader: &mut R) -> io::Result<Option<T>> {
+    let Some(len) = read_frame_len(reader)? else {
+        return Ok(None);
+    };
+    let len = len as usize;
     if len > MAX_FRAME {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!("frame too large: {len}"),
         ));
     }
-    let mut body = vec![0u8; len];
-    reader.read_exact(&mut body)?;
-    ciborium::de::from_reader(body.as_slice())
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))
+    let body = read_frame_body(reader, len)?;
+    let value = ciborium::de::from_reader(body.as_slice())
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+    Ok(Some(value))
+}
+
+pub fn read_message<R: Read, T: DeserializeOwned>(reader: &mut R) -> io::Result<T> {
+    match read_message_opt(reader)? {
+        Some(value) => Ok(value),
+        None => Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "connection closed before a frame",
+        )),
+    }
 }
 
 #[cfg(test)]
