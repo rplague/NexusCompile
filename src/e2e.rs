@@ -272,6 +272,130 @@ mod local_remote {
         assert!(job.prepare(&cache).unwrap().invocation.out_dir.join("libdemo.rlib").is_file());
     }
 
+    /// One lib crate that links a build-script-style archive from `OUT_DIR`.
+    ///
+    /// `subdir` is `""` or e.g. `"lib"`; `OUT_DIR` always stays
+    /// `target/debug/build/<hash>/out`, so a subdirectory case exercises the
+    /// `-L native=<OUT_DIR>/...` form as well.
+    fn native_lib_job(tag: &str, subdir: &str) -> (crate::test_support::TempDir, PathBuf, UnitJob) {
+        let root = crate::test_support::TempDir::new(tag);
+        let project = root.join("project");
+        let target = project.join("target/debug");
+        let out = target.join("deps");
+        let gen_dir = target.join("build/native-0123456789abcdef/out");
+        let link_dir = if subdir.is_empty() {
+            gen_dir.clone()
+        } else {
+            gen_dir.join(subdir)
+        };
+        for dir in [project.join("src"), out.clone(), link_dir.clone()] {
+            fs::create_dir_all(&dir).unwrap();
+        }
+
+        // A build script would run `cc` here; a Rust staticlib needs nothing
+        // beyond the toolchain the rest of these tests already use.
+        let native_src = root.join("native.rs");
+        fs::write(&native_src, "pub extern \"C\" fn probe() -> u32 { 42 }\n").unwrap();
+        let status = std::process::Command::new("rustc")
+            .args([
+                "--crate-name",
+                "calloca",
+                "--crate-type",
+                "staticlib",
+                "--emit=link",
+                "--out-dir",
+            ])
+            .arg(&link_dir)
+            .arg(&native_src)
+            .status()
+            .expect("spawn rustc");
+        assert!(status.success(), "build libcalloca.a");
+        assert!(link_dir.join("libcalloca.a").is_file());
+
+        fs::write(project.join("src/lib.rs"), "pub fn demo() -> u32 { 7 }\n").unwrap();
+        let args: Vec<String> = vec![
+            "--crate-name".into(),
+            "demo".into(),
+            "--crate-type".into(),
+            "lib".into(),
+            "--edition".into(),
+            "2021".into(),
+            "--out-dir".into(),
+            out.display().to_string(),
+            "--emit=dep-info,metadata,link".into(),
+            "-L".into(),
+            format!("native={}", link_dir.display()),
+            "-l".into(),
+            "static=calloca".into(),
+            project.join("src/lib.rs").display().to_string(),
+        ];
+        let env = HashMap::from([
+            ("CARGO_MANIFEST_DIR".into(), project.display().to_string()),
+            ("OUT_DIR".into(), gen_dir.display().to_string()),
+            ("TARGET".into(), "x86_64-unknown-linux-gnu".into()),
+            ("PROFILE".into(), "debug".into()),
+            ("CARGO_INCREMENTAL".into(), "0".into()),
+        ]);
+        let manifest = collect_unit(&project, Path::new("rustc"), &args, &env).unwrap();
+        assert!(
+            manifest
+                .inputs
+                .iter()
+                .any(|input| input.path == "deps/native/libcalloca.a"),
+            "the archive must be a plan input"
+        );
+        let unit = UnitHash(manifest.hash().unwrap());
+        let plan = build_plan(&project, &args, &env, &manifest).unwrap();
+        let plan_bytes = encode_plan(&plan).unwrap();
+        let plan_path = root.join("plan");
+        fs::write(&plan_path, &plan_bytes).unwrap();
+        let plan_hash = hash_bytes(&plan_bytes);
+        let (_, plan_len) = hash_file(&plan_path).unwrap();
+        let job = UnitJob::from_plan_file(
+            &plan_path,
+            unit,
+            plan_hash,
+            plan_len,
+            root.join("work"),
+            manifest.toolchain_id.clone(),
+            unit_target(&args, &env),
+        )
+        .unwrap();
+        let cache_dir = root.join("cache");
+        (root, cache_dir, job)
+    }
+
+    fn run_native_lib_case(tag: &str, subdir: &str) {
+        let (_root, cache_dir, job) = native_lib_job(tag, subdir);
+        let cache = UnitCache::open(&cache_dir, 32 * 1024 * 1024).unwrap();
+        let workspace = Workspace::new(&cache_dir);
+        let result =
+            executor::execute_job(&job, "rustc", &cache, &workspace, JobSource::Local).unwrap();
+        assert_eq!(
+            result.exit_code,
+            0,
+            "stderr: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert!(job
+            .prepare(&cache)
+            .unwrap()
+            .invocation
+            .out_dir
+            .join("libdemo.rlib")
+            .is_file());
+    }
+
+    #[test]
+    fn local_compile_links_build_script_static_library() {
+        run_native_lib_case("native-static", "");
+    }
+
+    #[test]
+    fn local_compile_links_native_library_in_out_dir_subdir() {
+        run_native_lib_case("native-subdir", "lib");
+    }
+
     #[tokio::test]
     async fn local_coordinator_uses_provider_lease() {
         let (_root, cache_dir, job) = project("local-coordinator");
