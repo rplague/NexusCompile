@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "NexusCompile"
-version = "0.2.2-11281"
+version = "0.2.3-12031"
 dependencies = [
  "async-trait",
  "chrono",

@@ -417,6 +417,7 @@ pub fn prepare_invocation(manifest: &Unit, work: &Path) -> Result<RustcInvocatio
         }
         index += 1;
     }
+    check_link_inputs(manifest, &args, &cwd, work)?;
 
     Ok(RustcInvocation {
         cwd,
@@ -424,6 +425,58 @@ pub fn prepare_invocation(manifest: &Unit, work: &Path) -> Result<RustcInvocatio
         env,
         out_dir,
     })
+}
+
+/// Every planned `deps/<kind>/<name>` input must be reachable through a
+/// matching `-L <kind>=<dir>` argument after substitution.
+///
+/// `collect_inputs` copies a link directory's artifacts into `deps/<kind>/`
+/// and `canonicalize_link_path` rewrites the argument to point there. The two
+/// rules live in different modules, so the relation is asserted here: a search
+/// path that silently names another directory would otherwise surface only as
+/// the linker's "perhaps an -L flag is missing?".
+fn check_link_inputs(
+    manifest: &Unit,
+    args: &[String],
+    cwd: &Path,
+    work: &Path,
+) -> Result<(), String> {
+    let mut link_dirs: Vec<(String, PathBuf)> = Vec::new();
+    let mut index = 0;
+    while index < args.len() {
+        let value = if args[index] == "-L" {
+            index += 1;
+            args.get(index).map(String::as_str)
+        } else {
+            args[index].strip_prefix("-L")
+        };
+        if let Some(value) = value {
+            let (kind, dir) = value.split_once('=').unwrap_or(("unknown", value));
+            link_dirs.push((kind.to_string(), resolve_path(cwd, dir)));
+        }
+        index += 1;
+    }
+
+    for input in &manifest.inputs {
+        let Some(rest) = input.path.strip_prefix("deps/") else {
+            continue;
+        };
+        let Some((kind, _)) = rest.split_once('/') else {
+            continue;
+        };
+        let expected = work.join("deps").join(kind);
+        if !link_dirs
+            .iter()
+            .any(|(arg_kind, dir)| arg_kind == kind && *dir == expected)
+        {
+            return Err(format!(
+                "link input {} is unreachable: argv has no -L {kind}={}",
+                input.path,
+                expected.display()
+            ));
+        }
+    }
+    Ok(())
 }
 
 pub fn substitute(value: &str, work: &Path) -> String {
@@ -749,6 +802,51 @@ mod tests {
             substitute("--target-dir=<TARGET>", &work),
             format!("--target-dir={}", work.join("target").display())
         );
+    }
+
+    fn link_sandbox(tag: &str) -> (TempDir, PathBuf) {
+        let root = TempDir::new(tag);
+        let work = root.join("work");
+        for dir in ["pkg/src", "out", "deps/native"] {
+            fs::create_dir_all(work.join(dir)).unwrap();
+        }
+        fs::write(work.join("pkg/src/lib.rs"), "pub fn f() {}\n").unwrap();
+        (root, work)
+    }
+
+    fn link_manifest(path: &str) -> Unit {
+        let mut unit = manifest();
+        unit.inputs = vec![Input {
+            path: path.into(),
+            source: InputSource::Bytes {
+                digest: Hash32([0; 32]),
+            },
+        }];
+        unit
+    }
+
+    #[test]
+    fn link_input_must_be_reachable_from_argv() {
+        let (_root, work) = link_sandbox("plan-link-reach");
+        let mut unit = link_manifest("deps/native/libcalloca.a");
+        unit.args.push("-L".into());
+        unit.args.push("native=<DEPS>/native".into());
+        assert!(prepare_invocation(&unit, &work).is_ok());
+
+        // The pre-fix mapping: the archive lands in `deps/native`, while the
+        // search path names `<OUT>`.
+        *unit.args.last_mut().unwrap() = "native=<OUT>".into();
+        let error = prepare_invocation(&unit, &work).unwrap_err();
+        assert!(error.contains("deps/native/libcalloca.a"), "{error}");
+        assert!(error.contains("is unreachable"), "{error}");
+    }
+
+    #[test]
+    fn link_input_check_accepts_attached_l_form() {
+        let (_root, work) = link_sandbox("plan-link-attached");
+        let mut unit = link_manifest("deps/native/libcalloca.a");
+        unit.args.push("-Lnative=<DEPS>/native".into());
+        assert!(prepare_invocation(&unit, &work).is_ok());
     }
 
     #[test]

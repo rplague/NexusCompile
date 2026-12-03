@@ -137,14 +137,7 @@ pub fn collect_unit(
     let target = unit_target(args, env);
 
     let toolchain_id = toolchain_id(rustc, &target)?;
-    let native_out_dir = env.get("OUT_DIR").map(|value| resolve_path(cwd, value));
-    let canonical_args = canonicalize_args(
-        args,
-        &manifest_dir,
-        &out_dir,
-        native_out_dir.as_deref(),
-        env,
-    );
+    let canonical_args = canonicalize_args(args, &manifest_dir, &out_dir, env);
     let canonical_env = canonicalize_env(env, &manifest_dir, &out_dir);
     let inputs = collect_inputs(cwd, &manifest_dir, args, env)?;
     let canonical_cwd = normalize_path_token(&cwd.to_string_lossy(), &out_dir, "<OUT>");
@@ -549,7 +542,6 @@ fn canonicalize_args(
     args: &[String],
     manifest_dir: &Path,
     out_dir: &Path,
-    native_out_dir: Option<&Path>,
     env: &HashMap<String, String>,
 ) -> Vec<String> {
     let target_dir = env.get("CARGO_TARGET_DIR").map(PathBuf::from);
@@ -571,15 +563,12 @@ fn canonicalize_args(
         } else if arg == "-L" {
             result.push(arg.clone());
             if let Some(value) = args.get(index + 1) {
-                result.push(canonicalize_link_path(value, native_out_dir));
+                result.push(canonicalize_link_path(value));
                 index += 2;
                 continue;
             }
         } else if let Some(value) = arg.strip_prefix("-L") {
-            result.push(format!(
-                "-L{}",
-                canonicalize_link_path(value, native_out_dir)
-            ));
+            result.push(format!("-L{}", canonicalize_link_path(value)));
         } else {
             let mut value = normalize_path_token(arg, out_dir, "<OUT>");
             if let Some(target_dir) = &target_dir {
@@ -600,19 +589,13 @@ fn canonicalize_extern(value: &str) -> String {
     }
 }
 
-fn canonicalize_link_path(value: &str, native_out_dir: Option<&Path>) -> String {
-    let (kind, path) = value.split_once('=').unwrap_or(("unknown", value));
-    // Build scripts put native libraries in OUT_DIR and emit
-    // `-L native=<OUT_DIR>`. Those files are inlined under `out/`, so the
-    // search path must follow them instead of pointing at `deps/native`,
-    // which only carries copied dependency artifacts. `--out-dir` is not the
-    // same directory (it is usually `target/<profile>/deps`).
-    if kind != "dependency"
-        && let Some(out_env) = native_out_dir
-        && Path::new(path).starts_with(out_env)
-    {
-        return format!("{kind}={}", normalize_path_token(path, out_env, "<OUT>"));
-    }
+fn canonicalize_link_path(value: &str) -> String {
+    let (kind, _) = value.split_once('=').unwrap_or(("unknown", value));
+    // `collect_inputs` copies every non-`dependency` link directory into
+    // `deps/<kind>/`, so the argument must name that same directory,
+    // including a build script's `OUT_DIR`. Pointing at `<OUT>` (rustc's own
+    // output directory) separated the archive from the search path and made
+    // the linker fail with "perhaps an -L flag is missing?".
     format!("{kind}=<DEPS>/{kind}")
 }
 
@@ -915,7 +898,7 @@ mod tests {
     }
 
     #[test]
-    fn native_link_dir_in_build_out_dir_follows_the_out_group() {
+    fn native_link_dir_points_at_the_copied_directory() {
         let root = TempDir::new("manifest-native-link");
         let deps = root.join("deps");
         let build_out = root.join("build").join("out");
@@ -944,10 +927,11 @@ mod tests {
         ];
         let manifest = collect_unit(&root, Path::new("rustc"), &args, &env).unwrap();
         let args = manifest.args.join(" ");
-        assert!(args.contains("-L native=<OUT>"), "args: {args}");
         assert!(args.contains("-L native=<DEPS>/native"), "args: {args}");
+        assert!(!args.contains("-L native=<OUT>"), "args: {args}");
         let paths: Vec<&str> = manifest.inputs.iter().map(|i| i.path.as_str()).collect();
         assert!(paths.contains(&"deps/native/libnative_core.a"));
+        assert!(!paths.contains(&"out/libnative_core.a"));
     }
 
     #[test]
